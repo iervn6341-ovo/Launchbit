@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Launchbit is a background launcher: no Dock tile of its own and no entry in
+       the app switcher or Mission Control. It is woken by its pinned Dock icon,
+       the hotkey or a hot corner. -->
+  <key>LSUIElement</key><string>1</string>
+  <key>CFBundleIdentifier</key><string>local.launchbit.launcher</string>
+  <key>CFBundleName</key><string>Launchbit</string>
+  <key>CFBundleDisplayName</key><string>Launchbit</string>
+  <key>CFBundleExecutable</key><string>Launchbit</string>
+  <key>CFBundleIconFile</key><string>Launchbit</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.2.0</string>
+  <key>CFBundleVersion</key><string>22</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh_TW</string>
+</dict>
+</plist>

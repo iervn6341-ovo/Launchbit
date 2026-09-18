@@ -1,0 +1,1988 @@
+import AppKit
+import AVFoundation
+import CoreImage
+import ImageIO
+
+@MainActor
+final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegate, TileActions {
+    let store: LauncherStore
+    let window: LauncherWindow
+    let root = CanvasView()
+    let wallpaperView = BackdropImageView()
+    let shade = BackdropView()
+    let glass = BackdropEffectView()
+    let folderPanel = BackdropEffectView()
+    let search = NSSearchField()
+    /// Two live grids rather than one. The level behind an open folder used to
+    /// be torn down and replaced by the folder's own contents, with a bitmap
+    /// snapshot standing in for it. That snapshot cost about 32 ms to take over
+    /// a 146-app library -- paid on the click whenever the cached one was for
+    /// the wrong level -- and, being a quarter-resolution picture of a grid
+    /// drawn at 2x, it was visibly softer than what it replaced: icons looked
+    /// shrunken and the folder tiles' pale outlines bled outwards. Keeping both
+    /// levels as real views removes the capture, removes the rebuild on the way
+    /// back out, and leaves the background at full fidelity.
+    let rootScroll = LauncherScrollView()
+    let rootGrid = CanvasView()
+    let cardScroll = LauncherScrollView()
+    let cardGrid = CanvasView()
+    var scroll: LauncherScrollView { folder == nil ? rootScroll : cardScroll }
+    var grid: CanvasView { folder == nil ? rootGrid : cardGrid }
+    let dots = NSView()
+    let empty = NSTextField(labelWithString: "")
+    let folderTitle = NSButton()
+    let folderBack = NSButton()
+    let settingsButton = NSButton()
+    var onSettings: (() -> Void)?
+    var onDismissSettings: (() -> Void)?
+    var onError: ((String) -> Void)?
+    private(set) var isVisible = false
+    /// Folders can hold folders, so the open folder is the last entry of a path
+    /// rather than a single id. `folder` stays the current level so the rest of
+    /// the controller reads unchanged.
+    private var folderPath: [String] = []
+    private var folder: String? {
+        get { folderPath.last }
+        set { folderPath = newValue.map { [$0] } ?? [] }
+    }
+    private var page = 0
+    private var folderPage = 0
+    private var selectedID: String?
+    private var rootTiles: [TileView] = []
+    private var cardTiles: [TileView] = []
+    private var tiles: [TileView] {
+        get { folder == nil ? rootTiles : cardTiles }
+        set { if folder == nil { rootTiles = newValue } else { cardTiles = newValue } }
+    }
+    /// The tiles of the level that is not being laid out. While a folder is open
+    /// these are on screen behind the card, so they still need repainting.
+    private var inactiveTiles: [TileView] { folder == nil ? cardTiles : rootTiles }
+    private var eventMonitor: Any?
+    private var scrollDelta: CGFloat = 0
+    private var lastPageChange = Date.distantPast
+    private var lastScrollTime: TimeInterval = -.infinity
+    /// How much wheel movement counts as a deliberate step. Measured on an MX
+    /// Master, one detent is worth about 5.7 line units, so this triggers on a
+    /// single detent while ignoring the sub-unit dribble a free-spinning wheel
+    /// produces as it coasts to a stop. Trackpad-style pixel deltas are much
+    /// finer grained, hence the separate figure.
+    private let wheelStepLines: CGFloat = 2
+    private let wheelStepPoints: CGFloat = 6
+    private var pendingIconIDs = Set<String>()
+    private var edgeTimer: Timer?
+    private var edgeDirection = 0
+    private var immediateEdgeTurned = false
+    private var renderToken = 0
+    private var visibilityToken = 0
+    private var isPresenting = false
+    private var pendingRefresh = false
+    private var gestureStartOffset: CGFloat?
+    private var gestureStartPage = 0
+    private var gestureLastDistance: CGFloat = 0
+    private var gestureLastTime: TimeInterval = 0
+    private var gestureVelocity: CGFloat = 0
+    private var pageAnimationToken = 0
+    private var isPaging = false
+    /// One cache per grid. Sharing a single cache meant every step in or out of
+    /// a folder looked like a content change and rebuilt every tile; with the
+    /// two grids kept alive, closing a folder now finds the level below exactly
+    /// as it was left and rebuilds nothing.
+    private struct GridCache {
+        var items: [String] = []
+        var folder: String?
+        var preferences: Preferences?
+        var size = NSSize.zero
+    }
+    private var rootCache = GridCache()
+    private var cardCache = GridCache()
+    private var cache: GridCache {
+        get { folder == nil ? rootCache : cardCache }
+        set { if folder == nil { rootCache = newValue } else { cardCache = newValue } }
+    }
+    private var cachedItems: [String] {
+        get { cache.items } set { cache.items = newValue }
+    }
+    private var cachedFolder: String? {
+        get { cache.folder } set { cache.folder = newValue }
+    }
+    private var cachedPreferences: Preferences? {
+        get { cache.preferences } set { cache.preferences = newValue }
+    }
+    private var cachedGridSize: NSSize {
+        get { cache.size } set { cache.size = newValue }
+    }
+    private var priorPresentation: NSApplication.PresentationOptions = []
+    private var wallpaperKey = ""
+    private let wallpaperQueue = DispatchQueue(label: "local.launchbit.wallpaper", qos: .utility)
+    private let wallpaperContext = CIContext(options: [.cacheIntermediates: false])
+    private var wallpaperTask: DispatchWorkItem?
+    private var iconRefreshScheduled = false
+    private var badgeTimer: Timer?
+    private var isDraggingItem = false
+    private var openingSettings = false
+    private var resizeObserver: NSObjectProtocol?
+    private var suppressScreenRelayout = false
+    private var launchingTile: TileView?
+    private var dragSourceID: String?
+    private var dragBaseItems: [String]?
+    private var dragPreviewItems: [String]?
+    private var dropCommitted = false
+    private var dropAnimationInProgress = false
+    private var preserveTilesOnNextRefresh = false
+    private var dragLayoutAnimationToken = 0
+    private var folderTransitionToken = 0
+    private var folderTransitionCleanupWorkItem: DispatchWorkItem?
+    private var plainFieldEditor: PlainFieldEditor?
+    private var dragNewPage = false
+    private var dragOverlay: BackdropImageView?
+    private var dragHoverTarget: String?
+    private var dragHoverTimer: Timer?
+    private var dragHoverGroupReady = false
+    private var dragHoverGroupingCandidate = false
+
+    var query: String { search.stringValue }
+    var items: [String] { store.items(query: query, folder: folder) }
+    var activePage: Int { get { folder == nil ? page : folderPage } set { if folder == nil { page = newValue } else { folderPage = newValue } } }
+    var columns: Int { folder == nil ? store.state.preferences.columns : store.state.preferences.folderColumns }
+    var rows: Int { folder == nil ? store.state.preferences.rows : store.state.preferences.folderRows }
+    var capacity: Int { columns * rows }
+    var vertical: Bool { store.state.preferences.vertical && folder == nil && query.isEmpty }
+    private var usesPersistedPages: Bool { folder == nil && query.isEmpty && !vertical }
+    private var basePageCount: Int {
+        let all = items
+        if usesPersistedPages {
+            return PagedLayout.pageCount(order: store.state.order, visible: all, capacity: capacity)
+        }
+        return max(1, (all.count + capacity - 1) / capacity)
+    }
+    var pageCount: Int { basePageCount + (dragNewPage && usesPersistedPages ? 1 : 0) }
+
+    init(store: LauncherStore) {
+        self.store = store
+        window = LauncherWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.borderless], backing: .buffered, defer: false)
+        super.init()
+        window.title = "Launchbit"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        window.contentView = root
+        root.wantsLayer = true
+        let fallback = CAGradientLayer()
+        fallback.colors = [NSColor(calibratedRed: 0.1, green: 0.25, blue: 0.34, alpha: 1).cgColor, NSColor(calibratedRed: 0.23, green: 0.15, blue: 0.32, alpha: 1).cgColor, NSColor(calibratedRed: 0.09, green: 0.11, blue: 0.22, alpha: 1).cgColor]
+        fallback.startPoint = CGPoint(x: 0, y: 0); fallback.endPoint = CGPoint(x: 1, y: 1)
+        root.layer = fallback
+        wallpaperView.imageScaling = .scaleAxesIndependently
+        root.addSubview(wallpaperView)
+        glass.material = .hudWindow; glass.blendingMode = .behindWindow; glass.state = .active
+        root.addSubview(glass)
+        shade.wantsLayer = true; shade.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.30).cgColor
+        root.addSubview(shade)
+        configureGrid(rootScroll, rootGrid)
+        folderPanel.material = .hudWindow; folderPanel.blendingMode = .withinWindow; folderPanel.state = .active
+        folderPanel.appearance = NSAppearance(named: .darkAqua)
+        folderPanel.wantsLayer = true; folderPanel.layer?.cornerRadius = 32
+        folderPanel.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        folderPanel.layer?.borderWidth = 1
+        root.addSubview(folderPanel)
+        configureGrid(cardScroll, cardGrid)
+
+        search.placeholderString = "搜尋"
+        search.font = .systemFont(ofSize: 15)
+        search.focusRingType = .none
+        search.sendsSearchStringImmediately = true
+        // The launcher search is a local filter, so disable recents and all
+        // automatic text services associated with ordinary text entry.
+        // AppKit focuses the first key view when the window becomes key, which
+        // would be this field. Refusing focus until the user actually types
+        // keeps macOS from parking its input companion next to it.
+        search.refusesFirstResponder = true
+        search.isAutomaticTextCompletionEnabled = false
+        search.cell?.usesSingleLineMode = true
+        (search.cell as? NSSearchFieldCell)?.searchMenuTemplate = nil
+        search.recentsAutosaveName = nil
+        search.delegate = self
+        search.appearance = NSAppearance(named: .darkAqua)
+        search.setAccessibilityLabel("搜尋應用程式")
+        root.addSubview(search)
+        root.addSubview(dots)
+        empty.font = .systemFont(ofSize: 19, weight: .medium); empty.textColor = .white
+        empty.alignment = .center; root.addSubview(empty)
+
+        folderTitle.isBordered = false; folderTitle.font = .systemFont(ofSize: 24, weight: .medium)
+        folderTitle.contentTintColor = .white; folderTitle.target = self; folderTitle.action = #selector(renameOpenFolder)
+        root.addSubview(folderTitle)
+        configureSymbolButton(folderBack, symbol: "chevron.left", label: "返回上一層", action: #selector(closeFolder))
+        root.addSubview(folderBack)
+        configureSymbolButton(settingsButton, symbol: "gearshape", label: "設定", action: #selector(settings))
+        root.addSubview(settingsButton)
+
+        // This temporary scene snapshot sits above both the old backdrop and
+        // the newly rendered folder. Cross-fading one coherent scene prevents
+        // the wallpaper, icons and card from appearing to move independently.
+
+        root.onBlank = { [weak self] event in self?.blankClick(event, insideFolder: false) }
+        root.onScroll = { [weak self] in self?.handleScroll($0) }
+        root.onPageDrag = { [weak self] delta, ended in self?.pageDrag(delta, ended: ended) }
+        root.makeMenu = { [weak self] in self?.backgroundMenu() ?? NSMenu() }
+        root.onDrop = { [weak self] id, point in self?.dropOnOuterCanvas(id, point: point) ?? false }
+        root.onDragLocation = { [weak self] point in self?.trackDragEdge(point) }
+        for canvas in [rootGrid, cardGrid] {
+            canvas.onBlank = { [weak self] event in self?.blankClick(event, insideFolder: true) }
+            canvas.onScroll = { [weak self] event in
+                guard let self else { return }
+                if self.vertical { self.scroll.scrollWheel(with: event) } else { self.handleScroll(event) }
+            }
+            canvas.onPageDrag = root.onPageDrag
+            canvas.makeMenu = root.makeMenu
+            canvas.onDrop = { [weak self] id, point in self?.dropOnBlank(id, point: point) ?? false }
+            canvas.onDragLocation = { [weak self, weak canvas] point in
+                guard let self, let canvas else { return }
+                self.trackDragEdge(self.root.convert(point, from: canvas))
+                self.previewDropOnBlank(at: point)
+            }
+        }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.window.isKeyWindow, self.isVisible else { return event }
+            return self.handleKey(event) ? nil : event
+        }
+        resizeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isVisible, !self.suppressScreenRelayout else { return }
+                self.configureWindow(); self.render()
+            }
+        }
+        // Instantiating the shared field editor costs ~20 ms the first time.
+        // Pay it at launch instead of inside the first show().
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            _ = self.window.fieldEditor(true, for: self.search)
+            self.plainFieldEditor?.isAutomaticTextCompletionEnabled = false
+        }
+    }
+
+    private func configureGrid(_ scroll: LauncherScrollView, _ grid: CanvasView) {
+        scroll.drawsBackground = false; scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = false; scroll.hasHorizontalScroller = false
+        scroll.scrollerStyle = .overlay; scroll.documentView = grid
+        scroll.wantsLayer = true
+        scroll.contentView.wantsLayer = true
+        scroll.horizontalScrollElasticity = .none
+        scroll.verticalScrollElasticity = .none
+        root.addSubview(scroll)
+    }
+
+    private func configureSymbolButton(_ button: NSButton, symbol: String, label: String, action: Selector) {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        button.imagePosition = .imageOnly; button.isBordered = false
+        button.contentTintColor = .white.withAlphaComponent(0.7)
+        button.target = self; button.action = action; button.toolTip = label; button.setAccessibilityLabel(label)
+    }
+
+    func toggle() { isVisible ? hide() : show() }
+    func show() {
+        guard !isVisible else { window.makeKeyAndOrderFront(nil); return }
+        Probe.startStallWatch()
+        Probe.note("show")
+        store.refreshBadges()
+        startBadgePolling()
+        visibilityToken += 1
+        let token = visibilityToken
+        isPresenting = true
+        openingSettings = false
+        isVisible = true; folder = nil; selectedID = nil
+        page = store.state.preferences.rememberPage ? store.state.lastPage : 0
+        search.stringValue = ""; scrollDelta = 0
+        clearApplicationLaunchAnimation()
+        // Hiding the menu bar posts didChangeScreenParameters, which used to
+        // drive a second configureWindow()/render() in the middle of show() --
+        // a full duplicate layout, ~8 ms, on every single open. Set the
+        // presentation options first so the one layout below sees the final
+        // screen metrics, and suppress the notification while it runs.
+        if !window.isVisible { priorPresentation = NSApp.presentationOptions }
+        suppressScreenRelayout = true
+        if !store.state.preferences.windowed { NSApp.presentationOptions = [.autoHideMenuBar] }
+        configureWindow()
+        render()
+        flushStaleTiles()
+        suppressScreenRelayout = false
+        NSApp.activate(ignoringOtherApps: true)
+        let alreadyOnscreen = window.isVisible
+        if !alreadyOnscreen { window.alphaValue = 0 }
+        // Deliberately not the search field. Focusing a text field makes macOS
+        // park its UIKit-hosted input companion (a TUINSWindow) beside it -- the
+        // input companion can take key focus. Typing still
+        // reaches the search box: handleKey() focuses it on the first printable
+        // character and forwards the keystroke.
+        search.refusesFirstResponder = true
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(root)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        animateLaunchSurface(showing: true, duration: reduced ? 0.12 : 0.28)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = reduced ? 0.12 : 0.28
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.75, 0.2, 1)
+            window.animator().alphaValue = 1
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.visibilityToken == token, self.isVisible else { return }
+                self.isPresenting = false
+                self.flushPendingRefresh()
+                if Date().timeIntervalSince(self.store.lastScan) > 30 { self.store.scan() }
+            }
+        })
+    }
+
+    func hide(deactivate: Bool = true, launching appID: String? = nil) {
+        guard isVisible else { return }
+        badgeTimer?.invalidate(); badgeTimer = nil
+        if isDraggingItem { finishInterruptedDrag() }
+        visibilityToken += 1
+        let token = visibilityToken
+        isVisible = false
+        isPresenting = false
+        if openingSettings {
+            onDismissSettings?()
+            openingSettings = false
+        }
+        gestureStartOffset = nil
+        stopEdgePaging()
+        store.state.lastPage = page; store.save()
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if let appID { animateApplicationLaunch(appID, duration: reduced ? 0.10 : 0.24) }
+        animateLaunchSurface(showing: false, duration: reduced ? 0.10 : 0.24, closingScale: appID == nil ? 1.045 : 1.09)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = reduced ? 0.10 : 0.24
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            window.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.visibilityToken == token, !self.isVisible else { return }
+                self.window.orderOut(nil)
+                self.clearApplicationLaunchAnimation()
+                NSApp.presentationOptions = self.priorPresentation
+                if deactivate { NSApp.hide(nil) }
+            }
+        })
+    }
+
+    private func animateLaunchSurface(showing: Bool, duration: TimeInterval, closingScale: CGFloat = 1.045) {
+        for view in [rootScroll, cardScroll] where !view.isHidden {
+            animateLaunchSurface(view, showing: showing, duration: duration, closingScale: closingScale)
+        }
+    }
+
+    private func animateLaunchSurface(_ scroll: LauncherScrollView, showing: Bool, duration: TimeInterval, closingScale: CGFloat) {
+        guard let layer = scroll.layer else { return }
+        let current = layer.presentation()?.transform ?? layer.transform
+        layer.removeAnimation(forKey: "launch-scale")
+        let target = CATransform3DIdentity
+        layer.transform = target
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        // Scale around the viewport's center, not the layer's top-left origin.
+        func centeredScale(_ scale: CGFloat) -> CATransform3D {
+            var transform = CATransform3DMakeTranslation(scroll.bounds.midX * (1 - scale), scroll.bounds.midY * (1 - scale), 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+            return transform
+        }
+        let animation = CABasicAnimation(keyPath: "transform")
+        animation.fromValue = NSValue(caTransform3D: showing && window.alphaValue == 0 ? centeredScale(1.07) : current)
+        animation.toValue = NSValue(caTransform3D: showing ? target : centeredScale(closingScale))
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.75, 0.2, 1)
+        animation.fillMode = .forwards; animation.isRemovedOnCompletion = showing
+        layer.add(animation, forKey: "launch-scale")
+    }
+
+    private func animateApplicationLaunch(_ id: String, duration: TimeInterval) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let tile = tiles.first(where: { $0.id == id }), let layer = tile.layer else { return }
+        clearApplicationLaunchAnimation()
+        launchingTile = tile
+        // Tile layers use AppKit's top-left geometry. Compensate explicitly so the
+        // icon expands around its own center instead of drifting down and right.
+        var enlarged = CATransform3DMakeTranslation(tile.bounds.midX * (1 - 1.42), tile.bounds.midY * (1 - 1.42), 0)
+        enlarged = CATransform3DScale(enlarged, 1.42, 1.42, 1)
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        scale.toValue = NSValue(caTransform3D: enlarged)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0; fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]; group.duration = duration
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.18, 0.72, 0.22, 1)
+        group.fillMode = .forwards; group.isRemovedOnCompletion = false
+        layer.add(group, forKey: "application-launch")
+    }
+
+    private func clearApplicationLaunchAnimation() {
+        launchingTile?.layer?.removeAnimation(forKey: "application-launch")
+        launchingTile = nil
+    }
+
+    func configureWindow() {
+        let prefs = store.state.preferences
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+        if prefs.windowed {
+            window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+            window.level = .normal; window.hasShadow = true
+            window.minSize = NSSize(width: 780, height: 560)
+            let size = NSSize(width: min(1100, screen.visibleFrame.width - 80), height: min(760, screen.visibleFrame.height - 80))
+            window.setContentSize(size)
+            window.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.midY - size.height / 2))
+        } else {
+            window.styleMask = [.borderless]; window.level = .floating; window.hasShadow = false
+            window.setFrame(screen.frame, display: true)
+        }
+        updateWallpaper(screen)
+    }
+
+    private func updateWallpaper(_ screen: NSScreen) {
+        let prefs = store.state.preferences
+        glass.isHidden = prefs.wallpaper
+        wallpaperView.isHidden = !prefs.wallpaper
+        guard prefs.wallpaper else { return }
+        guard let url = WallpaperResolver.currentURL(for: screen) else { return }
+        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970 ?? 0
+        let screenSize = screen.frame.size
+        let backingScale = screen.backingScaleFactor
+        let key = "\(url.path)-\(modified)-\(prefs.blur)-\(screenSize)-\(backingScale)"
+        guard key != wallpaperKey else { return }
+        wallpaperKey = key
+        // The blur setting is in points, so the backdrop looks the same whatever
+        // the source resolution happens to be. It used to be applied in the
+        // decoded image's own pixels, which made the same setting mean wildly
+        // different things for a 214 px aerial thumbnail and a 4K still.
+        let effectiveRadius = prefs.blur * backingScale
+        // A Gaussian blur destroys every detail finer than its radius, so once
+        // the backdrop is blurred there is nothing to be gained from keeping it
+        // at the display's full resolution -- and keeping it there cost about
+        // 28 MB per copy, held three times over (CoreImage working buffer,
+        // CGImage, layer contents). Working at an eighth of the blur radius is
+        // indistinguishable (measured: at most a 7/255 channel difference at the
+        // default setting) and drops that to well under a megabyte. An unblurred
+        // wallpaper still decodes at full resolution, which is the whole point
+        // of decoding it at the display's density in the first place.
+        let reduction = max(1, effectiveRadius / 8)
+        let radius = effectiveRadius / reduction
+        let maxPixels = max(screenSize.width, screenSize.height) * backingScale * 1.5 / reduction
+        let targetRatio = screenSize.width / screenSize.height
+        wallpaperTask?.cancel()
+        let context = wallpaperContext
+        let task = DispatchWorkItem { [weak self] in
+            let cg: CGImage?
+            if WallpaperResolver.isVideo(url) {
+                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                generator.appliesPreferredTrackTransform = true
+                // Any frame will do; allowing the nearest keyframe keeps this to
+                // about 120 ms instead of forcing an exact-time decode.
+                generator.requestedTimeToleranceBefore = .positiveInfinity
+                generator.requestedTimeToleranceAfter = .positiveInfinity
+                generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
+                cg = try? generator.copyCGImage(at: .zero, actualTime: nil)
+            } else if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: maxPixels, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+            } else { cg = nil }
+            guard let cg else { return }
+            let ci = CIImage(cgImage: cg)
+            let extent = ci.extent
+            let crop: CGRect
+            if extent.width / extent.height > targetRatio {
+                let width = extent.height * targetRatio
+                crop = CGRect(x: (extent.width - width) / 2, y: 0, width: width, height: extent.height)
+            } else {
+                let height = extent.width / targetRatio
+                crop = CGRect(x: 0, y: (extent.height - height) / 2, width: extent.width, height: height)
+            }
+            let image: CGImage?
+            if radius > 0 {
+                let blurred = ci.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius]).cropped(to: crop)
+                image = context.createCGImage(blurred, from: crop)
+            } else {
+                // Nothing to filter, but cropping the decoded frame directly is a
+                // trap: a cropped CGImage shares its parent's buffer, so the whole
+                // frame stays alive, and an HDR aerial decodes at 16 bits per
+                // channel. Together that more than doubled the cost of a sharp
+                // wallpaper. Draw the crop into an 8-bit sRGB bitmap instead, which
+                // lets the full frame go.
+                let width = Int(crop.width.rounded()), height = Int(crop.height.rounded())
+                if width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+                   let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                    bitmap.interpolationQuality = .high
+                    bitmap.draw(cg, in: CGRect(x: -crop.origin.x, y: -crop.origin.y,
+                                               width: CGFloat(cg.width), height: CGFloat(cg.height)))
+                    image = bitmap.makeImage()
+                } else {
+                    image = cg.cropping(to: crop)
+                }
+            }
+            guard let image else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.wallpaperKey == key else { return }
+                self.wallpaperView.image = NSImage(cgImage: image, size: screenSize)
+            }
+        }
+        wallpaperTask = task
+        wallpaperQueue.async(execute: task)
+    }
+
+    /// Resolves and blurs the wallpaper before the first open so show() finds
+    /// it cached instead of decoding one mid-animation.
+    func prewarm() {
+        guard !isVisible, store.state.preferences.wallpaper,
+              let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        updateWallpaper(screen)
+    }
+
+    func wallpaperChanged() {
+        // Activation can generate Space notifications too. Keep the cached
+        // image when its URL, modification date and display dimensions match.
+        guard isVisible else { return }
+        let screen = window.screen ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let screen { updateWallpaper(screen) }
+    }
+
+    func refreshIcons(_ id: String) {
+        pendingIconIDs.insert(id)
+        scheduleTileRepaint()
+    }
+
+    /// A badge change repaints exactly the tiles that draw it -- including the
+    /// folders that add it into their total -- through the same batching an
+    /// arriving icon uses.
+    func refreshBadges(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        pendingIconIDs.formUnion(ids)
+        scheduleTileRepaint()
+    }
+
+    private func scheduleTileRepaint() {
+        guard !iconRefreshScheduled else { return }
+        iconRefreshScheduled = true
+        // Icons arrive one at a time from the loading queue, and each wave
+        // repaints every tile that draws one. A 50 ms window turned a cold
+        // prewarm of ~146 icons into about twenty repaint waves in the first
+        // second the launcher was on screen -- which is when it is most likely
+        // to be clicked. A wider window merges them without a visible delay.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.iconRefreshScheduled = false
+            let ids = self.pendingIconIDs
+            self.pendingIconIDs.removeAll()
+            guard !ids.isEmpty else { return }
+            Probe.note("iconRefresh \(ids.count) ids")
+            // While hidden nothing is on screen to repaint, but the tiles are
+            // reused by the next show(), so record that they owe a redraw.
+            let reach = self.isVisible ? self.tileInterestRect : .null
+            // The other level is either off screen entirely or sitting behind an
+            // open card, where every one of its tiles is in view; there is no
+            // page to be off, so it has no reach test of its own.
+            let otherReach: NSRect = self.isVisible && self.folder != nil ? .infinite : .null
+            for (group, rect) in [(self.tiles, reach), (self.inactiveTiles, otherReach)] {
+                for tile in group where tile.dependsOnIcon(in: ids) {
+                    if tile.frame.intersects(rect) { tile.iconsAreStale = false; tile.needsDisplay = true }
+                    else { tile.iconsAreStale = true }
+                }
+            }
+        }
+    }
+
+    /// The current page plus one page either side. Icons that land outside it
+    /// are repainted by `flushStaleTiles()` when that page comes into reach.
+    private var tileInterestRect: NSRect {
+        guard !vertical else { return scroll.documentVisibleRect.insetBy(dx: 0, dy: -scroll.contentSize.height) }
+        let width = scroll.contentSize.width
+        guard width > 0 else { return grid.bounds }
+        return NSRect(x: CGFloat(activePage - 1) * width, y: 0, width: width * 3, height: max(grid.bounds.height, 1))
+    }
+
+    private func flushStaleTiles() {
+        let reach = tileInterestRect
+        for tile in tiles where tile.iconsAreStale && tile.frame.intersects(reach) {
+            tile.iconsAreStale = false
+            tile.needsDisplay = true
+        }
+    }
+
+    func refresh() {
+        // A folder anywhere in the path may have collapsed or been dissolved.
+        // Truncate before anything else, including the deferral below: leaving a
+        // dead folder at the top of the path would render an empty grid until
+        // the deferred refresh landed.
+        if let broken = folderPath.firstIndex(where: { store.state.folders[$0] == nil }) {
+            folderPath.removeSubrange(broken...)
+        }
+        if isPresenting || isPaging || gestureStartOffset != nil { pendingRefresh = true; return }
+        let preserveTiles = preserveTilesOnNextRefresh
+        preserveTilesOnNextRefresh = false
+        guard isVisible else { rootCache = GridCache(); cardCache = GridCache(); return }
+        render(animateReorder: preserveTiles)
+        // A rename, alias or folder-membership edit changes what existing tiles
+        // draw without changing the item list. Repaint instead of rebuilding.
+        if !preserveTiles { for tile in rootTiles + cardTiles { tile.refreshMetadata() } }
+    }
+
+    private func flushPendingRefresh() {
+        guard pendingRefresh, !isPresenting, !isPaging, gestureStartOffset == nil else { return }
+        pendingRefresh = false; refresh()
+    }
+
+    func preferencesChanged() {
+        if store.state.preferences.showBadges {
+            store.refreshBadges()
+            if isVisible { startBadgePolling() }
+        } else {
+            badgeTimer?.invalidate(); badgeTimer = nil
+            store.forgetBadges()
+        }
+        if isVisible { configureWindow(); render() }
+    }
+
+    /// Badges change while the launcher is open -- mail arrives, an update
+    /// finishes. The read itself runs off the main thread and only reports back
+    /// when something actually differs, so a slow poll costs nothing visible.
+    private func startBadgePolling() {
+        badgeTimer?.invalidate()
+        guard store.state.preferences.showBadges, BadgeReader.isTrusted else { return }
+        let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.store.refreshBadges() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        badgeTimer = timer
+    }
+
+    func render(force: Bool = false, animateReorder: Bool = false) {
+        renderToken += 1
+        let size = root.bounds.size, prefs = store.state.preferences
+        guard size.width > 0 else { return }
+        wallpaperView.frame = root.bounds; glass.frame = root.bounds; shade.frame = root.bounds
+        let top: CGFloat = prefs.windowed ? 30 : max(42, (window.screen?.safeAreaInsets.top ?? 0) + 24)
+        search.frame = NSRect(x: (size.width - 280) / 2, y: top, width: 280, height: 30)
+        search.isHidden = folder != nil
+        folderTitle.isHidden = folder == nil; folderBack.isHidden = folder == nil
+        folderTitle.title = folder.map { store.title($0) } ?? ""
+        folderTitle.frame = NSRect(x: (size.width - 420) / 2, y: top - 4, width: 420, height: 42)
+        folderBack.frame = NSRect(x: max(30, (size.width - 740) / 2), y: top, width: 32, height: 32)
+        var availableWidth = min(size.width - (prefs.windowed ? 60 : 110), folder == nil ? 1360 : 840)
+        let bottom: CGFloat = prefs.windowed ? 68 : 108
+        var gridTop = top + 72
+        var gridHeight = max(300, size.height - gridTop - bottom)
+        folderPanel.isHidden = folder == nil
+        cardScroll.isHidden = folder == nil
+        // The level below stays on screen behind the card, dimmed, and must not
+        // take the clicks, drags or scrolls that belong to the card or to the
+        // background that dismisses it.
+        rootScroll.alphaValue = folder == nil ? 1 : Self.backdropAlpha
+        rootScroll.isInert = folder != nil
+        setBackdropBlur(folder != nil, animated: false)
+        if folder != nil {
+            // The card is measured from its contents instead of being a fixed
+            // box. A fixed box meant a larger folder grid just packed more into
+            // the same space; now more rows or columns make the card grow, and
+            // the insets below are what keeps the outermost names clear of its
+            // edge rather than running into the corner radius.
+            let cellWidth = CGFloat(prefs.iconSize) + 96
+            let cellHeight = CGFloat(prefs.iconSize) + 70
+            let panelWidth = min(size.width - 90, CGFloat(columns) * cellWidth + Self.folderInsetX * 2)
+            let panelHeight = min(size.height - 110, CGFloat(rows) * cellHeight + Self.folderInsetTop + Self.folderInsetBottom)
+            let panelY = (size.height - panelHeight) / 2
+            folderPanel.frame = NSRect(x: (size.width - panelWidth) / 2, y: panelY, width: panelWidth, height: panelHeight)
+            folderTitle.frame = NSRect(x: (size.width - 420) / 2, y: panelY + 24, width: 420, height: 40)
+            folderBack.frame = NSRect(x: folderPanel.frame.minX + 26, y: panelY + 28, width: 32, height: 32)
+            availableWidth = panelWidth - Self.folderInsetX * 2
+            gridTop = panelY + Self.folderInsetTop
+            gridHeight = panelHeight - Self.folderInsetTop - Self.folderInsetBottom
+        }
+        scroll.frame = NSRect(x: (size.width - availableWidth) / 2, y: gridTop, width: availableWidth, height: gridHeight)
+        scroll.hasVerticalScroller = vertical
+        scroll.pagingHandler = vertical ? nil : { [weak self] in self?.handleScroll($0) }
+        let all = Probe.time("    items") { items }
+        Probe.time("    pageClamp") { activePage = min(max(0, activePage), pageCount - 1) }
+        let slots = Probe.time("    tileSlots") { tileSlots(for: all) }
+        let cellWidth = availableWidth / CGFloat(columns)
+        let cellHeight = max(80, gridHeight / CGFloat(rows))
+        let contentHeight = vertical ? max(gridHeight, ceil(CGFloat(all.count) / CGFloat(columns)) * cellHeight) : gridHeight
+        let contentWidth = vertical ? availableWidth : availableWidth * CGFloat(pageCount)
+        let gridSize = NSSize(width: contentWidth, height: contentHeight)
+        let canReuseTiles = Set(all) == Set(cachedItems) && folder == cachedFolder && prefs == cachedPreferences && gridSize == cachedGridSize
+        let rebuild = force || (!canReuseTiles && all != cachedItems) || folder != cachedFolder || prefs != cachedPreferences || gridSize != cachedGridSize
+        if rebuild {
+            Probe.note("    render: rebuilding \(all.count) tiles for \(folder ?? "root")")
+            pageAnimationToken += 1; isPaging = false; gestureStartOffset = nil
+            scroll.contentView.layer?.removeAllAnimations()
+            grid.subviews.forEach { $0.removeFromSuperview() }; tiles.removeAll()
+        }
+        grid.frame = NSRect(origin: .zero, size: gridSize)
+        grid.wantsLayer = true
+        if !vertical { setPageOffset(CGFloat(activePage) * availableWidth, animated: false) }
+        let icon = min(CGFloat(prefs.iconSize), cellWidth - 32, cellHeight - 40)
+        if rebuild {
+            for (index, id) in all.enumerated() {
+                // Load icons before movement begins, including the next page.
+                if store.state.folders[id] != nil {
+                    for member in store.visibleApps(in: id).prefix(9) { _ = store.icon(member) }
+                } else { _ = store.icon(id) }
+                let tile = TileView(id: id, store: store, iconSize: max(40, icon), showsName: prefs.showNames)
+                tile.actions = self
+                let slot = slots[id] ?? index
+                let pageIndex = vertical ? 0 : slot / capacity
+                let localIndex = vertical ? slot : slot % capacity
+                tile.frame = NSRect(x: CGFloat(pageIndex) * availableWidth + CGFloat(localIndex % columns) * cellWidth, y: CGFloat(localIndex / columns) * cellHeight, width: cellWidth, height: cellHeight)
+                grid.addSubview(tile); tiles.append(tile)
+            }
+            cachedItems = all; cachedFolder = folder; cachedPreferences = prefs; cachedGridSize = gridSize
+        } else if all != cachedItems {
+            layoutTiles(in: all, animated: animateReorder)
+            cachedItems = all
+        }
+        Probe.time("    updateSelection") { updateSelection() }
+        Probe.time("    updatePageDots") { updatePageDots(size: size, bottom: bottom) }
+        empty.stringValue = store.isScanning && all.isEmpty ? "正在尋找應用程式⋯" : query.isEmpty ? "這裡還沒有應用程式" : "找不到「\(query)」"
+        empty.frame = NSRect(x: 40, y: size.height / 2 - 15, width: size.width - 80, height: 32)
+        empty.isHidden = !all.isEmpty
+        settingsButton.frame = NSRect(x: size.width - 54, y: size.height - 47, width: 28, height: 28)
+        // Tiles that were kept rather than rebuilt may owe a repaint from icons
+        // that arrived while this level was not the one on screen.
+        Probe.time("    flushStaleTiles") { flushStaleTiles() }
+    }
+
+    @objc private func dotClick(_ sender: NSButton) { changePage(to: sender.tag) }
+
+    /// Tearing the dots down and re-creating them was the largest single cost in
+    /// a render that changed nothing else -- around 2 ms of a 4 ms render, paid
+    /// on every folder open and close. The row only has to be rebuilt when the
+    /// number of pages changes.
+    private var cachedDotCount = -1
+    private func updatePageDots(size: NSSize? = nil, bottom: CGFloat? = nil) {
+        let size = size ?? root.bounds.size
+        let bottom = bottom ?? (store.state.preferences.windowed ? 68 : 108)
+        let count = pageCount
+        dots.isHidden = vertical || count <= 1
+        let dotWidth = CGFloat(count) * 22
+        dots.frame = NSRect(x: (size.width - dotWidth) / 2, y: size.height - bottom + 24, width: dotWidth, height: 24)
+        if folder != nil { dots.frame.origin.y = folderPanel.frame.maxY - 36 }
+        if count != cachedDotCount {
+            cachedDotCount = count
+            dots.subviews.forEach { $0.removeFromSuperview() }
+            for index in 0..<count {
+                let dot = PageDot(frame: NSRect(x: CGFloat(index) * 22, y: 0, width: 22, height: 24))
+                dot.tag = index; dot.target = self; dot.action = #selector(dotClick(_:))
+                dot.setAccessibilityLabel("第 \(index + 1) 頁，共 \(count) 頁")
+                dots.addSubview(dot)
+            }
+        }
+        for case let dot as PageDot in dots.subviews { dot.current = dot.tag == activePage }
+    }
+    private func changePage(to value: Int, animate: Bool = true, preserveSelection: Bool = false) {
+        let value = min(max(0, value), pageCount - 1)
+        activePage = value
+        if !preserveSelection { selectedID = nil }
+        updateSelection()
+        for case let dot as PageDot in dots.subviews { dot.current = dot.tag == value }
+        flushStaleTiles()
+        lastPageChange = Date()
+        setPageOffset(CGFloat(value) * scroll.contentSize.width, animated: animate)
+    }
+
+    private func updateSelection() {
+        for tile in rootTiles + cardTiles { tile.selected = tile.id == selectedID }
+    }
+
+    private func tileSlots(for displayOrder: [String]) -> [String: Int] {
+        guard usesPersistedPages else {
+            return Dictionary(uniqueKeysWithValues: displayOrder.enumerated().map { ($0.element, $0.offset) })
+        }
+        let normal = PagedLayout.slots(order: store.state.order, visible: items, capacity: capacity)
+        guard displayOrder != items else { return normal }
+        // During a drag, retain the persisted page gaps while assigning the
+        // reordered apps to those slots. This is what lets neighbours move aside
+        // without jumping to a different coordinate system.
+        var available = items.compactMap { normal[$0] }.sorted()
+        var next = (available.last ?? -1) + 1
+        while available.count < displayOrder.count { available.append(next); next += 1 }
+        return Dictionary(uniqueKeysWithValues: zip(displayOrder, available).map { ($0.0, $0.1) })
+    }
+
+    private func frameForTile(at slot: Int) -> NSRect {
+        let cellWidth = tiles.first?.frame.width ?? scroll.contentSize.width / CGFloat(columns)
+        let cellHeight = tiles.first?.frame.height ?? max(80, scroll.bounds.height / CGFloat(rows))
+        let pageWidth = scroll.contentSize.width
+        let pageIndex = vertical ? 0 : slot / capacity
+        let localIndex = vertical ? slot : slot % capacity
+        return NSRect(
+            x: CGFloat(pageIndex) * pageWidth + CGFloat(localIndex % columns) * cellWidth,
+            y: CGFloat(localIndex / columns) * cellHeight,
+            width: cellWidth,
+            height: cellHeight
+        )
+    }
+
+    private func layoutTiles(in order: [String], animated: Bool = true) {
+        let byID = Dictionary(uniqueKeysWithValues: tiles.map { ($0.id, $0) })
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let slots = tileSlots(for: order)
+        let placements: [(TileView, NSRect)] = order.enumerated().compactMap { index, id in
+            byID[id].map { ($0, frameForTile(at: slots[id] ?? index)) }
+        }
+        dragLayoutAnimationToken += 1
+        let token = dragLayoutAnimationToken
+        guard animated, !reduceMotion else {
+            for (tile, destination) in placements { tile.frame = destination }
+            return
+        }
+
+        // Animate the AppKit frames themselves. Animating CALayer.position here used
+        // Core Animation's unflipped coordinates while the grid is flipped, which
+        // made tiles travel toward a visually offset row during rapid retargeting.
+        // The old pairing -- 0.16 s on a curve that covered 77% of the distance in
+        // its first 40 ms -- moved a displaced tile up to 44 px per frame, so
+        // neighbours appeared to jump aside rather than make way. Measured over
+        // the same drag, this pairing keeps the largest step to about 17 px.
+        // (AppKit clamps an animator() timing function to 0...1, so a control
+        // point past 1 buys a softer landing but no actual overshoot.)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.26
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.34, 0.78, 0.28, 1.07)
+            for (tile, destination) in placements where tile.frame != destination {
+                tile.animator().frame = destination
+            }
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, token == self.dragLayoutAnimationToken else { return }
+                // Snap only the newest requested layout to exact cell boundaries.
+                // This prevents interrupted animations from retaining sub-pixel drift.
+                for (tile, destination) in placements { tile.frame = destination }
+            }
+        })
+    }
+
+    private func previewDropOnBlank(at point: NSPoint) {
+        guard let source = dragSourceID, let base = dragBaseItems, !base.isEmpty,
+              point.x >= 0, point.y >= 0, point.x <= grid.bounds.maxX, point.y <= grid.bounds.maxY else { return }
+        let cellWidth = scroll.contentSize.width / CGFloat(columns)
+        let cellHeight = max(80, scroll.bounds.height / CGFloat(rows))
+        let dropPage = vertical ? 0 : Int(point.x / scroll.contentSize.width)
+        let localX = vertical ? point.x : point.x.truncatingRemainder(dividingBy: scroll.contentSize.width)
+        let slot = max(0, dropPage * capacity + Int(point.y / cellHeight) * columns + Int(localX / cellWidth))
+        let rootPoint = root.convert(point, from: grid)
+        if dragNewPage && (dropPage >= basePageCount || rootPoint.x > scroll.frame.maxX - Self.dragEdgeWidth) {
+            if dragPreviewItems != nil {
+                dragPreviewItems = nil
+                layoutTiles(in: base)
+            }
+            return
+        }
+        var preview = base
+        preview.removeAll { $0 == source }
+        let slots = tileSlots(for: base)
+        if let first = base.filter({ $0 != source && (slots[$0] ?? .max) >= slot }).min(by: { (slots[$0] ?? .max) < (slots[$1] ?? .max) }),
+           let index = preview.firstIndex(of: first) {
+            preview.insert(source, at: index)
+        } else {
+            preview.append(source)
+        }
+        guard preview != dragPreviewItems else { return }
+        dragPreviewItems = preview
+        layoutTiles(in: preview)
+    }
+
+    private var pageAnimationDuration: TimeInterval {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.28
+    }
+
+    private func setPageOffset(_ offset: CGFloat, animated: Bool) {
+        pageAnimationToken += 1
+        let token = pageAnimationToken
+        let clip = scroll.contentView
+        let origin = NSPoint(x: offset, y: 0)
+        let duration = pageAnimationDuration
+        isPaging = animated && duration > 0 && abs(clip.bounds.origin.x - offset) > 0.5
+        guard isPaging else {
+            clip.scroll(to: origin); scroll.reflectScrolledClipView(clip)
+            return
+        }
+        // Both outgoing and incoming pages stay in the same layer-backed document.
+        // AppKit interpolates its viewport; no icon loading or view replacement occurs here.
+        // The curve matters as much as the frame rate here: the previous one
+        // covered 73% of the page in the first quarter of the duration (up to
+        // 128 px in a single frame) and then crawled through the last 1%, which
+        // reads as a snap followed by a stall. This one spreads the travel out,
+        // roughly halving the largest per-frame step.
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
+            clip.animator().setBoundsOrigin(origin)
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, token == self.pageAnimationToken else { return }
+                self.isPaging = false
+                self.scroll.reflectScrolledClipView(self.scroll.contentView)
+                self.flushPendingRefresh()
+            }
+        })
+    }
+
+    private func pageDrag(_ delta: CGFloat, ended: Bool) {
+        guard !vertical else { return }
+        settleFolderTransition()
+        let now = ProcessInfo.processInfo.systemUptime
+        if gestureStartOffset == nil {
+            gestureStartOffset = scroll.contentView.bounds.origin.x
+            gestureStartPage = activePage
+            gestureLastDistance = 0; gestureLastTime = now; gestureVelocity = 0
+            flushStaleTiles()
+            pageAnimationToken += 1; isPaging = false
+            scroll.contentView.layer?.removeAllAnimations()
+        }
+        let elapsed = now - gestureLastTime
+        if elapsed > 0.001 && delta != gestureLastDistance {
+            gestureVelocity = (delta - gestureLastDistance) / elapsed
+        } else if elapsed > 0.12 { gestureVelocity = 0 }
+        gestureLastDistance = delta; gestureLastTime = now
+        if ended {
+            let target = PageMotion.target(start: gestureStartPage, distance: Double(delta), velocity: Double(gestureVelocity), width: Double(scroll.contentSize.width), count: pageCount)
+            gestureStartOffset = nil
+            changePage(to: target)
+            flushPendingRefresh()
+        } else if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let offset = PageMotion.offset(start: Double(gestureStartOffset!), distance: Double(delta), width: Double(scroll.contentSize.width), count: pageCount)
+            scroll.contentView.scroll(to: NSPoint(x: offset, y: 0))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    private func handleScroll(_ event: NSEvent) {
+        guard !vertical, !isDraggingItem, event.momentumPhase.isEmpty else { return }
+        settleFolderTransition()
+        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) ? event.scrollingDeltaX : event.scrollingDeltaY
+        if !event.phase.isEmpty {
+            if event.phase.contains(.began) { scrollDelta = 0 }
+            scrollDelta += delta
+            if event.phase.contains(.cancelled) {
+                let originPage = gestureStartOffset == nil ? activePage : gestureStartPage
+                gestureStartOffset = nil; scrollDelta = 0
+                changePage(to: originPage)
+            } else if event.phase.contains(.ended) {
+                pageDrag(scrollDelta, ended: true); scrollDelta = 0
+            } else { pageDrag(scrollDelta, ended: false) }
+        } else {
+            // A wheel has no gesture phase, so every burst has to stand on its own.
+            // What made this feel unresponsive was not the trigger threshold but
+            // the lock-out: every event arriving in the 0.38 s after a page turn
+            // was thrown away rather than queued. Recording an MX Master showed
+            // 299 of 337 events discarded that way during ordinary scrolling, so
+            // a continuous scroll kept losing input. Now a pause starts a fresh
+            // burst, everything else accumulates, and the only limit is that one
+            // page finishes animating before the next one starts.
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastScrollTime > 0.2 { scrollDelta = 0 }
+            lastScrollTime = now
+            scrollDelta += delta
+            let step = event.hasPreciseScrollingDeltas ? wheelStepPoints : wheelStepLines
+            if abs(scrollDelta) >= step, Date().timeIntervalSince(lastPageChange) >= pageAnimationDuration {
+                changePage(to: activePage + (scrollDelta < 0 ? 1 : -1))
+                scrollDelta = 0
+            }
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        folder = nil; page = 0; selectedID = items.first
+        render()
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) { activateSelection(); return true }
+        if selector == #selector(NSResponder.cancelOperation(_:)) { escape(); return true }
+        return false
+    }
+
+    private func handleKey(_ event: NSEvent) -> Bool {
+        settleFolderTransition()
+        let command = event.modifierFlags.contains(.command)
+        if openingSettings {
+            if event.keyCode == 53 || (command && event.charactersIgnoringModifiers == ",") {
+                onDismissSettings?(); return true
+            }
+            return false
+        }
+        if command && event.charactersIgnoringModifiers == "," { settings(); return true }
+        if command && event.charactersIgnoringModifiers == "f" { focusSearch(); return true }
+        if command && event.charactersIgnoringModifiers == "r" { store.scan(); return true }
+        if event.keyCode == 53 { escape(); return true }
+        if event.keyCode == 36 || event.keyCode == 76 { activateSelection(); return true }
+        if event.keyCode == 116 { changePage(to: activePage - 1); return true }
+        if event.keyCode == 121 { changePage(to: activePage + 1); return true }
+        if [123, 124, 125, 126].contains(event.keyCode) {
+            if command && (event.keyCode == 123 || event.keyCode == 124) {
+                changePage(to: activePage + (event.keyCode == 124 ? 1 : -1)); return true
+            }
+            if !query.isEmpty && (event.keyCode == 123 || event.keyCode == 124) && window.firstResponder is NSTextView { return false }
+            let offset = event.keyCode == 123 ? -1 : event.keyCode == 124 ? 1 : event.keyCode == 125 ? columns : -columns
+            let all = items
+            guard !all.isEmpty else { return true }
+            let old = selectedID.flatMap { all.firstIndex(of: $0) }
+            let next = old.map { min(all.count - 1, max(0, $0 + offset)) } ?? min(activePage * capacity, all.count - 1)
+            selectedID = all[next]
+            if !vertical { changePage(to: next / capacity, preserveSelection: true) }
+            else { updateSelection() }
+            if vertical, let tile = tiles.first(where: { $0.id == selectedID }) { grid.scrollToVisible(tile.frame) }
+            return true
+        }
+        if !command && !event.modifierFlags.contains(.control), let chars = event.characters, !chars.isEmpty,
+           chars.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }), !(window.firstResponder is NSTextView) {
+            if folder != nil { folder = nil; render() }
+            focusSearch()
+            window.firstResponder?.keyDown(with: event)
+            return true
+        }
+        return false
+    }
+
+    private func activateSelection() {
+        if let id = selectedID ?? items.dropFirst(activePage * capacity).first { activate(id) }
+    }
+    private func escape() {
+        if folder != nil { closeFolder() }
+        else if !query.isEmpty { search.stringValue = ""; selectedID = nil; page = 0; render() }
+        else { hide() }
+    }
+    /// `insideFolder` is true for the grid itself, which while a folder is open
+    /// lives inside the card.
+    /// Gives the search box focus on purpose, lifting the refusal that keeps it
+    /// from being focused automatically.
+    private func focusSearch() {
+        search.refusesFirstResponder = false
+        window.makeFirstResponder(search)
+    }
+
+    private func blankClick(_ event: NSEvent, insideFolder: Bool) {
+        Probe.note("blank click insideFolder \(insideFolder) clickCount \(event.clickCount) folder \(folder ?? "none")")
+        // Any new input wins over the current visual transition immediately.
+        settleFolderTransition()
+        // Empty space inside an open folder's card belongs to the folder. Closing
+        // on that meant a folder with a half-empty last row shut itself the
+        // moment you clicked one of its gaps.
+        if folder != nil && insideFolder { return }
+        // Only the first click of a rapid burst does anything. The card opens
+        // centred, so the rest of a burst aimed at a folder icon lands out here:
+        // gating dismissal alone still let those clicks close the folder again,
+        // which is the "it bounces back to the grid" complaint. Gating both keeps
+        // a hammered folder open, while a new single click still closes the
+        // folder, and the one after that still dismisses Launchbit.
+        guard event.clickCount == 1 else { Probe.note("  IGNORED: click burst"); return }
+        guard folder == nil else { closeFolder(); return }
+        hide()
+    }
+
+    func activate(_ id: String) {
+        settleFolderTransition()
+        if store.state.folders[id] != nil {
+            // A second click on a folder that is already open would otherwise
+            // rebuild the grid and replay the zoom from the start.
+            guard folderPath.last != id else { return }
+            let fromRoot = folder == nil
+            Probe.note("activate folder \(id)")
+            Probe.time("  openFolder") { openFolder(id); folderPage = 0; search.stringValue = ""; selectedID = nil }
+            Probe.time("  render") { render() }
+            Probe.time("  firstResponder") { window.makeFirstResponder(grid) }
+            Probe.time("  animateOpen") { animateFolderOpen(fromRoot: fromRoot) }
+        } else if let app = store.apps[id] {
+            hide(deactivate: false, launching: id)
+            let delay = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                let configuration = NSWorkspace.OpenConfiguration(); configuration.activates = true
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app.path), configuration: configuration) { _, error in
+                    if let error { DispatchQueue.main.async { self?.onError?("無法開啟 \(app.name)：\(error.localizedDescription)") } }
+                }
+            }
+        }
+    }
+
+
+    /// Navigates to `id`, keeping `folderPath` a genuine root-to-leaf chain.
+    /// Appending blindly would let the same folder appear twice -- reopening the
+    /// current folder produced a path like [outer, outer], which then reported
+    /// the wrong depth and could not be backed out of properly.
+    private func openFolder(_ id: String) {
+        if store.state.parent(of: id) == folderPath.last {
+            folderPath.append(id)
+            return
+        }
+        var path = [id]
+        var current = id
+        while let owner = store.state.parent(of: current), !path.contains(owner) {
+            path.insert(owner, at: 0)
+            current = owner
+        }
+        folderPath = path
+    }
+
+    @objc func closeFolder() {
+        guard folder != nil else { return }
+        settleFolderTransition()
+        let outgoingCard = folderPanel.frame
+        let hadFolder = folder != nil
+        if !folderPath.isEmpty { folderPath.removeLast() }
+        folderPage = 0; selectedID = nil
+        Probe.note("closeFolder")
+        Probe.time("  render") { render() }
+        Probe.time("  firstResponder") { window.makeFirstResponder(folder == nil ? root : grid) }
+        // Stepping from one folder up into its parent is still a folder view, so
+        // only the last step out plays the closing animation; the rest reuse the
+        // opening one so the levels read as going back up the stack.
+        if hadFolder { animateFolderClose(card: outgoingCard) }
+    }
+
+    private static let folderCurve = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
+    /// The card springs open and settles; closing is a shorter squash. Both are
+    /// longer than the flat 0.14 s ease they replace, which is what makes the
+    /// motion readable -- a bounce has to have room to overshoot and come back.
+    /// Nothing waits on them: every click calls settleFolderTransition() first,
+    /// so a hammered folder still responds on the frame it is clicked.
+    private static let folderOpenDuration: CFTimeInterval = 0.42
+    private static let folderCloseDuration: CFTimeInterval = 0.26
+    private static let folderFadeDuration: CFTimeInterval = 0.17
+
+    /// Scaling a layer about its centre. AppKit keeps a backing layer's anchor
+    /// point in the corner, so a plain `transform.scale` slides the card across
+    /// the screen as it grows; each step carries its own centring translation
+    /// instead.
+    private static func centeredScale(_ scale: CGFloat, _ size: CGSize) -> CATransform3D {
+        var transform = CATransform3DMakeTranslation(size.width * (1 - scale) / 2, size.height * (1 - scale) / 2, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        return transform
+    }
+
+    /// A damped spring, sampled into keyframes. CASpringAnimation would cover a
+    /// plain scalar, but the centring above means every step is a whole matrix,
+    /// so the curve is evaluated here: the standard underdamped response, which
+    /// overshoots by about 18% of the distance travelled at this damping and
+    /// then settles.
+    private static func springFrames(from start: CGFloat, to end: CGFloat, size: CGSize,
+                                     damping: CGFloat = 0.48, frequency: CGFloat = 3.1,
+                                     duration: CFTimeInterval) -> [NSValue] {
+        let steps = 48
+        let omega = 2 * .pi * frequency
+        let damped = omega * (1 - damping * damping).squareRoot()
+        return (0...steps).map { step in
+            guard step < steps else { return NSValue(caTransform3D: centeredScale(end, size)) }
+            let t = CGFloat(step) / CGFloat(steps) * CGFloat(duration)
+            let envelope = exp(-damping * omega * t) * (cos(damped * t) + (damping * omega / damped) * sin(damped * t))
+            return NSValue(caTransform3D: centeredScale(end - (end - start) * envelope, size))
+        }
+    }
+
+    /// The size the card was actually showing when a new click cut its animation
+    /// short. Removing an animation snaps the layer back to its model value, so
+    /// without this a folder closed 100 ms into its opening bounce would jump to
+    /// full size and only then squash away. nil means nothing was interrupted.
+    private var interruptedCardScale: CGFloat?
+
+    private func springIn(_ view: NSView, from: CGFloat, delay: CFTimeInterval = 0) -> CAAnimation {
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = Self.springFrames(from: from, to: 1, size: view.bounds.size, duration: Self.folderOpenDuration)
+        animation.calculationMode = .cubic
+        animation.duration = Self.folderOpenDuration
+        animation.beginTime = delay
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+    /// Closing puffs the card out a little before it drops away -- the same
+    /// squash that makes the opening bounce read, run in reverse.
+    private func squashOut(_ view: NSView, from start: CGFloat) -> CAAnimation {
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = [start, min(1.035, start + 0.06), 0.88].map { NSValue(caTransform3D: Self.centeredScale($0, view.bounds.size)) }
+        animation.keyTimes = [0, 0.3, 1]
+        animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
+        animation.calculationMode = .cubic
+        animation.duration = Self.folderCloseDuration
+        animation.fillMode = .forwards
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+    /// Opacity never bounces. Carrying a fade on the spring made the card blink
+    /// as the overshoot drove it past full; it rides its own short ease instead.
+    private func folderFade(_ from: CGFloat, _ to: CGFloat, duration: CFTimeInterval? = nil, delay: CFTimeInterval = 0) -> CAAnimation {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from; animation.toValue = to
+        animation.duration = duration ?? Self.folderFadeDuration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        animation.beginTime = delay
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+
+    /// How far the level below is dimmed while a folder card is over it, and
+    /// how much it is blurred. The grid behind the card is a live view now, so
+    /// its app names stayed perfectly legible right up to the card's edge, where
+    /// the card sliced them in half -- which reads as a folder whose text is
+    /// spilling out of it. Softening the level below puts it unmistakably
+    /// behind, the way Launchpad does.
+    static let backdropAlpha: CGFloat = 0.34
+    static let backdropBlur: CGFloat = 9
+
+    /// The space between the card's edge and the apps inside it.
+    static let folderInsetX: CGFloat = 46
+    static let folderInsetTop: CGFloat = 88
+    static let folderInsetBottom: CGFloat = 74
+
+    /// `nil` filters let the layer composite untouched; a zero-radius blur still
+    /// routes it through Core Image, so the filter is removed rather than zeroed.
+    private func setBackdropBlur(_ active: Bool, animated: Bool) {
+        guard let layer = rootScroll.layer else { return }
+        layer.removeAnimation(forKey: "backdrop-blur")
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        func ramp(_ from: CGFloat, _ to: CGFloat, _ duration: CFTimeInterval) {
+            let animation = CABasicAnimation(keyPath: "filters.backdrop.inputRadius")
+            animation.fromValue = from
+            animation.toValue = to
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animation.fillMode = .forwards
+            animation.isRemovedOnCompletion = false
+            layer.add(animation, forKey: "backdrop-blur")
+        }
+        // Ramping the radius back to zero needs the filter attached for the
+        // length of the animation, and render() has already taken it off by the
+        // time the closing animation starts -- so put it back and let the
+        // resting pass at the end of the transition remove it for good.
+        guard active || (animated && !reduced) else { layer.filters = nil; return }
+        guard let blur = CIFilter(name: "CIGaussianBlur") else { layer.filters = nil; return }
+        blur.setValue(active ? Self.backdropBlur : 0, forKey: kCIInputRadiusKey)
+        blur.name = "backdrop"
+        layer.filters = [blur]
+        guard animated, !reduced else { return }
+        if active { ramp(0, Self.backdropBlur, Self.folderOpenDuration) }
+        else { ramp(Self.backdropBlur, 0, Self.folderCloseDuration) }
+    }
+
+    private func animateFolderOpen(fromRoot: Bool) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let token = beginFolderTransition()
+        // The card springs up from noticeably smaller -- the old 1.5% was too
+        // little to see -- and its contents follow a beat later and from a touch
+        // further back. That lag is what reads as weight rather than a zoom.
+        folderPanel.layer?.removeAnimation(forKey: "folder-transition")
+        // Stepping into a nested folder keeps the same card on screen, so it
+        // starts much closer to full size -- there is no arrival to sell, only a
+        // change of contents.
+        let opening = interruptedCardScale ?? (fromRoot ? 0.86 : 0.94)
+        folderPanel.layer?.add(group(springIn(folderPanel, from: opening), folderFade(0.1, 1)), forKey: "folder-transition")
+        cardScroll.layer?.removeAnimation(forKey: "folder-transition")
+        cardScroll.layer?.add(group(springIn(cardScroll, from: min(1, opening + 0.04), delay: 0.035),
+                                    folderFade(0, 1, delay: 0.035)), forKey: "folder-transition")
+        for view in [folderTitle, folderBack, dots] as [NSView] where !view.isHidden {
+            view.layer?.removeAnimation(forKey: "folder-transition")
+            view.layer?.add(group(folderFade(0, 1, delay: 0.06)), forKey: "folder-transition")
+        }
+        // The level below dims but never scales. Scaling the background by even
+        // 1.5% made the wallpaper and app grid visibly jump when the card
+        // appeared. render() has already set its resting alpha, so the animation
+        // only has to carry it down from fully opaque -- and only when that is
+        // where it started. Opening a folder from inside another one leaves the
+        // root grid already dimmed, and re-running this would flash it back to
+        // full brightness first.
+        if fromRoot {
+            rootScroll.layer?.removeAnimation(forKey: "folder-transition")
+            rootScroll.layer?.add(group(folderFade(1, Self.backdropAlpha, duration: 0.26)), forKey: "folder-transition")
+            setBackdropBlur(true, animated: true)
+        }
+        finishFolderTransition(token, after: Self.folderOpenSettle)
+    }
+
+    private func animateFolderClose(card: NSRect) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let token = beginFolderTransition()
+        // The revealed level stays at its final coordinates; only its opacity
+        // changes while the outgoing card shrinks away. Going from one folder up
+        // into its parent reveals a card rather than the root grid, so the level
+        // that brightens is whichever one render() has just put back.
+        scroll.layer?.removeAnimation(forKey: "folder-transition")
+        scroll.layer?.add(group(folderFade(folder == nil ? Self.backdropAlpha : 0.45, scroll.alphaValue,
+                                            duration: Self.folderCloseDuration)), forKey: "folder-transition")
+        if folder == nil { setBackdropBlur(false, animated: true) }
+        // Animate the real card and its real tiles rather than a picture of
+        // them. Snapshotting meant rendering the view over the card's rect on
+        // every close -- about 19 ms of synchronous drawing -- and because a
+        // corner radius is a layer property that drawRect never produces, the
+        // picture came out square, which is the hard-edged block that flashed at
+        // the corners. render() has just hidden the card, so put it back for the
+        // length of the animation.
+        folderPanel.isHidden = false
+        folderPanel.frame = card
+        folderPanel.layer?.removeAnimation(forKey: "folder-transition")
+        let closing = interruptedCardScale ?? 1
+        folderPanel.layer?.add(group(squashOut(folderPanel, from: closing), folderFade(1, 0, duration: 0.2, delay: 0.05)), forKey: "folder-transition")
+        if folder == nil {
+            cardScroll.isHidden = false
+            cardScroll.layer?.removeAnimation(forKey: "folder-transition")
+            cardScroll.layer?.add(group(squashOut(cardScroll, from: closing), folderFade(1, 0, duration: 0.18, delay: 0.04)), forKey: "folder-transition")
+        }
+        finishFolderTransition(token, after: Self.folderCloseSettle)
+    }
+
+    private func beginFolderTransition() -> Int {
+        folderTransitionToken += 1
+        return folderTransitionToken
+    }
+
+
+    /// A new click settles the previous target immediately and starts a fresh
+    /// transition. This keeps rapid open/close clicks responsive without leaving
+    /// stale Core Animation snapshots over the live controls.
+    private func settleFolderTransition() {
+        // Read where the card is before the animation is torn off it.
+        if let layer = folderPanel.layer, layer.animation(forKey: "folder-transition") != nil,
+           !folderPanel.isHidden, let shown = layer.presentation()?.transform.m11, abs(shown - 1) > 0.01 {
+            interruptedCardScale = shown
+        } else {
+            interruptedCardScale = nil
+        }
+        folderTransitionToken += 1
+        folderTransitionCleanupWorkItem?.cancel()
+        folderTransitionCleanupWorkItem = nil
+        for view in [folderPanel, cardScroll, rootScroll, folderTitle, folderBack, dots] as [NSView] {
+            view.layer?.removeAnimation(forKey: "folder-transition")
+        }
+        // Cancelling the cleanup leaves whatever the interrupted animation had
+        // un-hidden on screen, so restore the resting state here as well.
+        folderPanel.isHidden = folder == nil
+        cardScroll.isHidden = folder == nil
+        rootScroll.alphaValue = folder == nil ? 1 : Self.backdropAlpha
+        setBackdropBlur(folder != nil, animated: false)
+    }
+
+    private func finishFolderTransition(_ token: Int, after duration: CFTimeInterval) {
+        folderTransitionCleanupWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, token == self.folderTransitionToken else { return }
+            Probe.note("transition cleanup")
+            for view in [self.folderPanel, self.cardScroll, self.rootScroll, self.folderTitle,
+                         self.folderBack, self.dots] as [NSView] {
+                view.layer?.removeAnimation(forKey: "folder-transition")
+            }
+            // The card and its grid were un-hidden to animate away; put them back
+            // to whatever the current level calls for. The backdrop's blur is
+            // held on through the close so it can ramp down, and comes off here.
+            self.folderPanel.isHidden = self.folder == nil
+            self.cardScroll.isHidden = self.folder == nil
+            self.setBackdropBlur(self.folder != nil, animated: false)
+        }
+        folderTransitionCleanupWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    /// Runs the motion and the fade side by side. Members carry their own delay
+    /// as an offset inside this group, so the group has to outlast the last one
+    /// to finish or it clips them.
+    private func group(_ animations: CAAnimation...) -> CAAnimation {
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = animations.map { $0.beginTime + $0.duration }.max() ?? 0
+        group.fillMode = .both
+        group.isRemovedOnCompletion = false
+        return group
+    }
+
+    /// How long the layers stay animated, so the cleanup that strips them does
+    /// not land while one is still running.
+    private static let folderOpenSettle: CFTimeInterval = folderOpenDuration + 0.08
+    private static let folderCloseSettle: CFTimeInterval = folderCloseDuration + 0.06
+
+    @objc private func renameOpenFolder() { if let folder { rename(folder) } }
+    @objc func settings() {
+        guard !openingSettings else { return }
+        settleFolderTransition()
+        openingSettings = true; onSettings?()
+    }
+
+    func settingsDidClose() {
+        openingSettings = false
+        if isVisible { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(root) }
+    }
+
+    func contextMenu(_ id: String) -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ActionMenuItem("開啟 \(store.title(id))") { [weak self] in self?.activate(id) })
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem("重新命名⋯") { [weak self] in self?.rename(id) })
+        // Folders can be filed inside other folders now, so this applies to both
+        // -- minus anything inside the folder being moved, which would detach it
+        // from the grid entirely.
+        let blocked = store.state.subtree(of: id)
+        let moveMenu = NSMenu()
+        for (key, value) in store.state.folders.sorted(by: { $0.value.name < $1.value.name })
+        where !blocked.contains(key) && !value.apps.contains(id) {
+            moveMenu.addItem(ActionMenuItem(value.name) { [weak self] in self?.store.change { _ = $0.group(id, onto: key) } })
+        }
+        if !moveMenu.items.isEmpty {
+            let move = NSMenuItem(title: "移至資料夾", action: nil, keyEquivalent: ""); move.submenu = moveMenu; menu.addItem(move)
+        }
+        if store.state.parent(of: id) != nil {
+            menu.addItem(ActionMenuItem("移出資料夾") { [weak self] in self?.store.change { $0.promote(id) } })
+        }
+        if store.state.folders[id] != nil {
+            menu.addItem(ActionMenuItem("解散資料夾") { [weak self] in self?.store.change { $0.dissolve(id) } })
+        } else {
+            menu.addItem(ActionMenuItem("建立資料夾⋯") { [weak self] in self?.createFolder(with: id) })
+            menu.addItem(ActionMenuItem("在 Finder 顯示") { [weak self] in
+                guard let self, let app = self.store.apps[id] else { return }
+                self.hide(deactivate: false); NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.path)])
+            })
+            menu.addItem(ActionMenuItem("隱藏 App") { [weak self] in self?.store.change { $0.hidden.insert(id) } })
+            if let path = store.apps[id]?.path, !path.hasPrefix("/System/") {
+                menu.addItem(.separator())
+                menu.addItem(ActionMenuItem("將 App 移到垃圾桶⋯") { [weak self] in self?.trash(id) })
+            }
+        }
+        return menu
+    }
+
+    func backgroundMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(ActionMenuItem("Launchbit 設定⋯", key: ",") { [weak self] in self?.settings() })
+        menu.addItem(ActionMenuItem("重新掃描應用程式", key: "r") { [weak self] in self?.store.scan() })
+        menu.addItem(ActionMenuItem("按名稱排序") { [weak self] in
+            guard let self else { return }
+            let order = self.store.state.order.sorted { self.store.title($0).localizedStandardCompare(self.store.title($1)) == .orderedAscending }
+            self.store.change { $0.order = order }
+        })
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem("結束 Launchbit", key: "q") { NSApp.terminate(nil) })
+        return menu
+    }
+
+    private func rename(_ id: String) {
+        let alert = NSAlert(); alert.messageText = "重新命名"; alert.informativeText = "只變更 Launchbit 顯示的名稱。"
+        let field = NSTextField(string: store.title(id)); field.frame = NSRect(x: 0, y: 0, width: 280, height: 26)
+        alert.accessoryView = field; alert.addButton(withTitle: "儲存"); alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard response == .alertFirstButtonReturn, !name.isEmpty else { return }
+            self?.store.change {
+                if $0.folders[id] != nil { $0.folders[id]!.name = name }
+                else { $0.aliases[id] = name }
+            }
+        }
+    }
+
+    private func createFolder(with id: String) {
+        // Pair with something at the same level, so making a folder inside a
+        // folder does not silently drag the app back out to the root.
+        let siblings = store.state.parent(of: id).map { store.visibleApps(in: $0) } ?? store.state.order
+        let candidates = siblings.filter { $0 != id && store.apps[$0] != nil && !store.state.hidden.contains($0) }
+        guard !candidates.isEmpty else { return }
+        let alert = NSAlert(); alert.messageText = "建立資料夾"
+        alert.informativeText = "將「\(store.title(id))」與下列 App 放入同一個資料夾。"
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 72))
+        let name = NSTextField(string: "資料夾"); name.frame = NSRect(x: 0, y: 42, width: 300, height: 26)
+        name.setAccessibilityLabel("資料夾名稱")
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 30))
+        popup.addItems(withTitles: candidates.map { store.title($0) })
+        popup.setAccessibilityLabel("另一個 App")
+        view.addSubview(name); view.addSubview(popup); alert.accessoryView = view
+        alert.addButton(withTitle: "建立"); alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = name
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn, popup.indexOfSelectedItem >= 0 else { return }
+            let target = candidates[popup.indexOfSelectedItem]
+            let title = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.store.change {
+                if let folder = $0.group(id, onto: target), !title.isEmpty { $0.folders[folder]?.name = title }
+            }
+        }
+    }
+
+    private func trash(_ id: String) {
+        guard let app = store.apps[id], !app.path.hasPrefix("/System/") else { return }
+        let alert = NSAlert(); alert.messageText = "將「\(store.title(id))」移到垃圾桶？"
+        alert.informativeText = "會移動 \(app.path)。\n不會刪除你的文件、設定或其他支援檔案；可從垃圾桶復原。"
+        alert.alertStyle = .warning; alert.addButton(withTitle: "移到垃圾桶"); alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                try FileManager.default.trashItem(at: URL(fileURLWithPath: app.path), resultingItemURL: nil)
+                self.store.change { $0.removeApp(id) }; self.store.scan()
+            } catch { self.onError?(error.localizedDescription) }
+        }
+    }
+
+    func drop(_ source: String, onto target: String, group: Bool, after: Bool) {
+        guard query.isEmpty, store.apps[source] != nil || store.state.folders[source] != nil else { return }
+        selectedID = nil
+        dropCommitted = true
+        discardDragNewPage(rendering: true)
+        if group {
+            animateIntoFolder(source: source, target: target)
+            return
+        }
+        preserveTilesOnNextRefresh = true
+        store.change { state in
+            if after {
+                let list = state.folders.first(where: { $0.value.apps.contains(target) })?.value.apps ?? state.order
+                if let index = list.firstIndex(of: target), index + 1 < list.count {
+                    state.move(source, before: list[index + 1])
+                } else if let key = state.folders.first(where: { $0.value.apps.contains(target) })?.key,
+                          !state.subtree(of: source).contains(key) {
+                    state.detach(source); state.folders[key]?.apps.append(source); state.collapseFolders()
+                } else { state.move(source, before: nil) }
+            } else { state.move(source, before: target) }
+        }
+    }
+
+    func previewDrop(_ source: String, around target: String, after: Bool) {
+        guard query.isEmpty, let base = dragBaseItems, dragSourceID == source else { return }
+        let preview = DragLayout.preview(items: base, source: source, around: target, after: after)
+        guard preview != dragPreviewItems else { return }
+        dragPreviewItems = preview
+        layoutTiles(in: preview)
+    }
+
+    func cancelDropPreview() {
+        guard let base = dragBaseItems, dragPreviewItems != nil else { return }
+        dragPreviewItems = nil
+        layoutTiles(in: base)
+    }
+
+    private func animateIntoFolder(source: String, target: String) {
+        dropAnimationInProgress = true
+        cancelDropPreview()
+        let finish: () -> Void = { [weak self] in
+            guard let self else { return }
+            var destinationFolder: String?
+            self.store.change { destinationFolder = $0.group(source, onto: target) }
+            self.dropAnimationInProgress = false
+            self.tiles.first(where: { $0.id == source })?.setDragSourceAppearance(false)
+            self.clearDragState()
+            if let destinationFolder { self.animateFolderArrival(destinationFolder) }
+        }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let targetTile = tiles.first(where: { $0.id == target }) else {
+            finish()
+            return
+        }
+
+        let start = targetTile.convert(targetTile.iconRect, to: grid).insetBy(dx: targetTile.iconSize * 0.08, dy: targetTile.iconSize * 0.08)
+        let overlay = NSImageView(frame: start)
+        overlay.image = store.icon(source)
+        overlay.imageScaling = .scaleProportionallyUpOrDown
+        overlay.alphaValue = 0.92
+        overlay.wantsLayer = true
+        grid.addSubview(overlay, positioned: .above, relativeTo: nil)
+
+        if let layer = targetTile.layer {
+            let pulse = CAKeyframeAnimation(keyPath: "transform")
+            func centered(_ scale: CGFloat) -> NSValue {
+                var transform = CATransform3DMakeTranslation(targetTile.bounds.midX * (1 - scale), targetTile.bounds.midY * (1 - scale), 0)
+                transform = CATransform3DScale(transform, scale, scale, 1)
+                return NSValue(caTransform3D: transform)
+            }
+            pulse.values = [centered(1), centered(0.88), centered(1.06), centered(1)]
+            pulse.keyTimes = [0, 0.35, 0.72, 1]
+            pulse.duration = 0.24
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(pulse, forKey: "folder-accept")
+        }
+
+        let destination = NSRect(x: start.midX - start.width * 0.10, y: start.midY - start.height * 0.10,
+                                 width: start.width * 0.20, height: start.height * 0.20)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.20
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.74, 0.28, 1)
+            overlay.animator().frame = destination
+            overlay.animator().alphaValue = 0
+        }, completionHandler: {
+            DispatchQueue.main.async {
+                overlay.removeFromSuperview()
+                finish()
+            }
+        })
+    }
+
+    private func animateFolderArrival(_ id: String) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let tile = tiles.first(where: { $0.id == id }), let layer = tile.layer else { return }
+        func centered(_ scale: CGFloat) -> NSValue {
+            var transform = CATransform3DMakeTranslation(tile.bounds.midX * (1 - scale), tile.bounds.midY * (1 - scale), 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+            return NSValue(caTransform3D: transform)
+        }
+        let pop = CAKeyframeAnimation(keyPath: "transform")
+        pop.values = [centered(0.72), centered(1.08), centered(1)]
+        pop.keyTimes = [0, 0.7, 1]
+        pop.duration = 0.25
+        pop.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(pop, forKey: "folder-arrival")
+    }
+
+    private func dropOnBlank(_ source: String, point: NSPoint) -> Bool {
+        guard query.isEmpty, store.apps[source] != nil || store.state.folders[source] != nil else { return false }
+        dropCommitted = true
+        let all = items
+        let cellWidth = scroll.contentSize.width / CGFloat(columns)
+        let cellHeight = scroll.bounds.height / CGFloat(rows)
+        let dropPage = vertical ? 0 : Int(point.x / scroll.contentSize.width)
+        let localX = vertical ? point.x : point.x.truncatingRemainder(dividingBy: scroll.contentSize.width)
+        let localSlot = max(0, Int(point.y / cellHeight) * columns + Int(localX / cellWidth))
+        let slot = dropPage * capacity + localSlot
+        let rootPoint = root.convert(point, from: grid)
+        if dragNewPage && usesPersistedPages && (dropPage >= basePageCount || rootPoint.x > scroll.frame.maxX - Self.dragEdgeWidth) {
+            let destinationPage = basePageCount
+            dragNewPage = false
+            page = destinationPage
+            preserveTilesOnNextRefresh = false
+            store.change { $0.moveToNewPage(source) }
+        } else {
+            discardDragNewPage(rendering: false)
+            let slots = tileSlots(for: all)
+            // Limit blank-space placement to the page under the pointer. The old
+            // global search could select the first app on the following page,
+            // while an open folder treated blank space as "add to this folder"
+            // and never changed the member's position at all.
+            let candidates = all.filter {
+                guard $0 != source, let candidateSlot = slots[$0] else { return false }
+                return vertical || candidateSlot / capacity == dropPage
+            }.sorted { (slots[$0] ?? .max) < (slots[$1] ?? .max) }
+            if let target = candidates.first(where: { (slots[$0] ?? .max) >= slot }) {
+                drop(source, onto: target, group: false, after: false)
+            } else if let target = candidates.last {
+                drop(source, onto: target, group: false, after: true)
+            } else if folder != nil {
+                // A page cannot normally contain only the dragged member, but
+                // retain it in its current folder if a sparse imported layout
+                // produces that case.
+                preserveTilesOnNextRefresh = true
+                store.change { state in
+                    guard let folder = self.folder,
+                          !state.subtree(of: source).contains(folder) else { return }
+                    state.detach(source)
+                    state.folders[folder]?.apps.append(source)
+                    state.collapseFolders()
+                }
+            } else {
+                preserveTilesOnNextRefresh = true
+                store.change { $0.move(source, before: nil) }
+            }
+        }
+        return true
+    }
+
+    func dragDidBegin(_ id: String) {
+        settleFolderTransition()
+        isDraggingItem = true
+        scrollDelta = 0
+        dragSourceID = id
+        dragBaseItems = items
+        dragPreviewItems = nil
+        dropCommitted = false
+        guard let tile = tiles.first(where: { $0.id == id }) else { return }
+        let iconFrame = tile.convert(tile.iconRect, to: root)
+        let image: NSImage
+        if store.state.folders[id] != nil,
+           let bitmap = tile.bitmapImageRepForCachingDisplay(in: tile.iconRect) {
+            tile.cacheDisplay(in: tile.iconRect, to: bitmap)
+            image = NSImage(size: tile.iconRect.size)
+            image.addRepresentation(bitmap)
+        } else {
+            image = store.icon(id)
+        }
+        let overlay = BackdropImageView(frame: iconFrame)
+        overlay.image = image
+        overlay.imageScaling = .scaleProportionallyUpOrDown
+        overlay.alphaValue = 0.96
+        overlay.wantsLayer = true
+        overlay.layer?.shadowColor = NSColor.black.cgColor
+        overlay.layer?.shadowOpacity = 0.28
+        overlay.layer?.shadowRadius = 12
+        overlay.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        root.addSubview(overlay, positioned: .above, relativeTo: nil)
+        dragOverlay = overlay
+        tile.setDragSourceAppearance(true)
+    }
+
+    func dragMoved(_ id: String, to windowPoint: NSPoint) {
+        guard isDraggingItem, dragSourceID == id else { return }
+        let rootPoint = root.convert(windowPoint, from: nil)
+        if let overlay = dragOverlay {
+            overlay.frame.origin = NSPoint(x: rootPoint.x - overlay.frame.width / 2,
+                                           y: rootPoint.y - overlay.frame.height / 2)
+        }
+        trackDragEdge(rootPoint)
+
+        guard scroll.frame.contains(rootPoint) else {
+            clearCustomDropTarget()
+            cancelDropPreview()
+            return
+        }
+        let gridPoint = dragGridPoint(for: rootPoint)
+        if let target = tiles.first(where: { $0.id != id && $0.frame.contains(gridPoint) }) {
+            updateCustomDropTarget(source: id, target: target, windowPoint: windowPoint)
+        } else {
+            clearCustomDropTarget()
+            previewDropOnBlank(at: gridPoint)
+        }
+    }
+
+    func dragDidEnd(_ id: String, at windowPoint: NSPoint) {
+        guard dragSourceID == id else { return }
+        let rootPoint = root.convert(windowPoint, from: nil)
+        let viewport = scroll.frame
+        let pagingEdgeDrop = edgeDirection != 0
+            && rootPoint.y >= viewport.minY - 56 && rootPoint.y <= viewport.maxY + 56
+        let insideGrid = viewport.contains(rootPoint) || pagingEdgeDrop
+        // Releasing just beyond a horizontal edge belongs to the page we have
+        // turned to, not to the canvas outside the folder. Clamp only for hit
+        // testing; leaving through the top or bottom still promotes the app.
+        let effectiveRootPoint = pagingEdgeDrop ? NSPoint(
+            x: min(max(rootPoint.x, viewport.minX + 1), viewport.maxX - 1),
+            y: min(max(rootPoint.y, viewport.minY + 1), viewport.maxY - 1)
+        ) : rootPoint
+        let gridPoint = dragGridPoint(for: effectiveRootPoint)
+        let target = insideGrid
+            ? tiles.first(where: { $0.id != id && $0.frame.contains(gridPoint) }) : nil
+        let group = target.map { $0.id == dragHoverTarget && dragHoverGroupReady } ?? false
+        let after = target.map { $0.convert(windowPoint, from: nil).x > $0.bounds.midX } ?? false
+
+        dragOverlay?.removeFromSuperview()
+        dragOverlay = nil
+        clearCustomDropTarget()
+        tiles.first(where: { $0.id == id })?.setDragSourceAppearance(false)
+        isDraggingItem = false
+        stopEdgePaging()
+
+        if let target {
+            drop(id, onto: target.id, group: group, after: after)
+        } else if insideGrid {
+            _ = dropOnBlank(id, point: gridPoint)
+        } else {
+            _ = dropOnOuterCanvas(id, point: rootPoint)
+        }
+
+        guard !dropAnimationInProgress else { return }
+        if !dropCommitted, let base = dragBaseItems { layoutTiles(in: base) }
+        clearDragState()
+    }
+
+    /// Core Animation can still be presenting the outgoing page when mouse-up
+    /// arrives. Coordinate conversion would then hit that old page even though
+    /// `activePage` and the dots already show the destination. Anchor the drag
+    /// to the logical page so the visual turn and persisted placement agree.
+    private func dragGridPoint(for rootPoint: NSPoint) -> NSPoint {
+        var point = grid.convert(rootPoint, from: root)
+        guard !vertical else { return point }
+        point.x = CGFloat(activePage) * scroll.contentSize.width + (rootPoint.x - scroll.frame.minX)
+        return point
+    }
+
+    private func updateCustomDropTarget(source: String, target: TileView, windowPoint: NSPoint) {
+        let local = target.convert(windowPoint, from: nil)
+        let canGroup = target.iconRect.insetBy(dx: target.iconSize * 0.18, dy: target.iconSize * 0.18).contains(local)
+            && store.state.folders[source] == nil
+            && (store.state.order.contains(target.id) || store.state.folders[target.id] != nil)
+        if canGroup {
+            guard dragHoverTarget != target.id || !dragHoverGroupingCandidate else { return }
+            clearCustomDropTarget()
+            cancelDropPreview()
+            dragHoverTarget = target.id
+            dragHoverGroupingCandidate = true
+            let timer = Timer(timeInterval: 0.20, repeats: false) { [weak self, weak target] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let target, self.isDraggingItem,
+                          self.dragHoverTarget == target.id else { return }
+                    self.dragHoverGroupReady = true
+                    target.setGroupTarget(true)
+                }
+            }
+            dragHoverTimer = timer
+            // A held mouse runs AppKit's event-tracking loop. Common mode keeps
+            // this dwell active until the user releases the dragged app.
+            RunLoop.main.add(timer, forMode: .common)
+        } else {
+            clearCustomDropTarget()
+            previewDrop(source, around: target.id, after: local.x > target.bounds.midX)
+        }
+    }
+
+    private func clearCustomDropTarget() {
+        dragHoverTimer?.invalidate()
+        dragHoverTimer = nil
+        if let id = dragHoverTarget { tiles.first(where: { $0.id == id })?.setGroupTarget(false) }
+        dragHoverTarget = nil
+        dragHoverGroupReady = false
+        dragHoverGroupingCandidate = false
+    }
+
+    private func dropOnOuterCanvas(_ id: String, point: NSPoint) -> Bool {
+        guard store.apps[id] != nil || store.state.folders[id] != nil else { return false }
+        if dragNewPage, usesPersistedPages,
+           (activePage >= basePageCount || point.x > scroll.frame.maxX - Self.dragEdgeWidth) {
+            let destinationPage = basePageCount
+            dropCommitted = true
+            dragNewPage = false
+            page = destinationPage
+            preserveTilesOnNextRefresh = false
+            store.change { $0.moveToNewPage(id) }
+            return true
+        }
+        let leftAFolder = folder != nil
+        dropCommitted = true
+        discardDragNewPage(rendering: false)
+        preserveTilesOnNextRefresh = true
+        if leftAFolder {
+            // Move the visible level before the synchronous refresh so the app
+            // immediately appears outside the folder where it was released.
+            if !folderPath.isEmpty { folderPath.removeLast() }
+            store.change { $0.promote(id) }
+        } else {
+            store.change { $0.move(id, before: nil) }
+        }
+        if leftAFolder, let index = items.firstIndex(of: id) {
+            selectedID = id
+            changePage(to: index / max(1, capacity), preserveSelection: true)
+        }
+        return true
+    }
+
+    private func finishInterruptedDrag() {
+        isDraggingItem = false
+        stopEdgePaging()
+        tiles.first(where: { $0.id == dragSourceID })?.setDragSourceAppearance(false)
+        dragOverlay?.removeFromSuperview()
+        dragOverlay = nil
+        clearCustomDropTarget()
+        let cancelledVirtualPage = dragNewPage && !dropCommitted
+        if cancelledVirtualPage { discardDragNewPage(rendering: true) }
+        else if !dropCommitted, let base = dragBaseItems { layoutTiles(in: base) }
+        clearDragState()
+    }
+
+    private func clearDragState() {
+        dragNewPage = false
+        dragSourceID = nil
+        dragBaseItems = nil
+        dragPreviewItems = nil
+        dropCommitted = false
+    }
+    private static let dragEdgeWidth: CGFloat = 92
+    private static let dragImmediateEdgeWidth: CGFloat = 18
+    private func trackDragEdge(_ point: NSPoint) {
+        guard isDraggingItem, !vertical else { return }
+        // A folder grid is much narrower than the full-screen window. Its own
+        // visible edges are the paging targets, matching Launchpad behaviour.
+        let viewport = scroll.frame
+        let verticallyNearViewport = point.y >= viewport.minY - 56 && point.y <= viewport.maxY + 56
+        let direction = verticallyNearViewport ? DragPaging.direction(
+            x: Double(point.x),
+            visibleMinX: Double(viewport.minX),
+            visibleMaxX: Double(viewport.maxX),
+            edgeWidth: Double(min(Self.dragEdgeWidth, max(48, viewport.width * 0.09)))
+        ) : 0
+        let immediateDirection = DragPaging.direction(
+            x: Double(point.x),
+            visibleMinX: Double(viewport.minX),
+            visibleMaxX: Double(viewport.maxX),
+            edgeWidth: Double(Self.dragImmediateEdgeWidth)
+        )
+        if direction != edgeDirection {
+            stopEdgePaging()
+            edgeDirection = direction
+            immediateEdgeTurned = false
+            guard direction != 0 else { return }
+            let timer = Timer(timeInterval: 0.42, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.performDragEdgePageTurn()
+                }
+            }
+            edgeTimer = timer
+            // Default-mode timers pause during mouse tracking, which made edge
+            // paging never fire while the app was actually being held.
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        // The pointer normally enters the wider dwell zone first. Do not return
+        // early merely because its direction is unchanged when it later reaches
+        // this outer strip.
+        if immediateDirection == direction, direction != 0, !immediateEdgeTurned {
+            immediateEdgeTurned = true
+            performDragEdgePageTurn()
+        }
+    }
+
+    private func performDragEdgePageTurn() {
+        guard isDraggingItem, edgeDirection != 0 else { return }
+        clearCustomDropTarget()
+        cancelDropPreview()
+        if edgeDirection > 0, usesPersistedPages,
+           activePage == basePageCount - 1, !dragNewPage {
+            presentDragNewPage()
+            return
+        }
+        let destination = activePage + edgeDirection
+        guard destination >= 0, destination < pageCount else { return }
+        changePage(to: destination, preserveSelection: true)
+    }
+
+    /// Adds a temporary empty page without rebuilding the tile views currently
+    /// participating in AppKit's drag session. Dropping there persists a page
+    /// break; cancelling simply shrinks the document back.
+    private func presentDragNewPage() {
+        guard isDraggingItem, usesPersistedPages, !dragNewPage else { return }
+        dragNewPage = true
+        var frame = grid.frame
+        frame.size.width = scroll.contentSize.width * CGFloat(pageCount)
+        grid.frame = frame
+        updatePageDots()
+        changePage(to: basePageCount)
+    }
+
+    private func discardDragNewPage(rendering: Bool) {
+        guard dragNewPage else { return }
+        dragNewPage = false
+        activePage = min(activePage, basePageCount - 1)
+        if rendering, isVisible { render() }
+    }
+    private func stopEdgePaging() {
+        edgeTimer?.invalidate()
+        edgeTimer = nil
+        edgeDirection = 0
+        immediateEdgeTurned = false
+    }
+    /// Hands the search box a field editor with macOS's text services disabled;
+    /// the flags on the NSSearchField itself do not reach the shared editor.
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        guard client as AnyObject? === search else { return nil }
+        // init(frame:) builds the whole text system; the designated
+        // init(frame:textContainer:) with a nil container leaves the editor with
+        // no layout manager, which silently swallows every keystroke.
+        if plainFieldEditor == nil { plainFieldEditor = PlainFieldEditor(frame: .zero) }
+        return plainFieldEditor
+    }
+
+    func windowDidResize(_ notification: Notification) { if isVisible { render() } }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { hide(); return false }
+    func windowDidResignKey(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isVisible, !self.window.isKeyWindow, self.window.attachedSheet == nil,
+                  !self.isDraggingItem, !self.openingSettings, !self.store.state.preferences.windowed else { return }
+            // Losing key focus only means "the user went elsewhere" when the new
+            // key window belongs to another app -- in which case this process has
+            // none. A window of our own taking focus (macOS parks a UIKit-hosted
+            // text-input host next to any focused text field, and it can take key)
+            // must not dismiss the launcher out from under the user.
+            if let key = NSApp.keyWindow, key !== self.window {
+                return
+            }
+            self.hide(deactivate: false)
+        }
+    }
+}

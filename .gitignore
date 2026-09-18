@@ -1,0 +1,34 @@
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift Package Manager and compiler caches
+.build/
+.swiftpm/xcode/package.xcworkspace/xcuserdata/
+.swiftpm/xcode/xcuserdata/
+
+# Xcode user-specific files
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Launchbit build products
+build/
+dist/
+
+# Local tools and editor settings
+.claude-flow/
+.idea/
+.vscode/
+*.log
+*.tmp
+.env
+.env.*
+
+# Legacy local migration snapshots may contain app names and preferences.
+# They are retained locally but are not part of Launchbit's functionality.
+migration/
