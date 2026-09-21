@@ -39,7 +39,14 @@ final class SettingsOverlayView: NSView {
     override func layout() {
         super.layout()
         let width = min(640, max(520, bounds.width - 48))
-        let height = min(650, max(480, bounds.height - 48))
+        // Tall enough that the appearance tab -- the longest one, at 544 pt
+        // since the grid settings were split into two groups -- fits without
+        // scrolling. A tab that scrolls by only a few points is worse than one
+        // that scrolls a lot: the rows shift under a pointer that has not moved,
+        // and the click that follows lands on a slider's track and sets it.
+        // Smaller screens still fall back to scrolling, which is why the scroll
+        // views stay.
+        let height = min(704, max(480, bounds.height - 48))
         panel.frame = NSRect(x: (bounds.width - width) / 2, y: (bounds.height - height) / 2, width: width, height: height)
     }
 
@@ -149,17 +156,55 @@ final class SettingsController: NSObject {
         open.autoresizingMask = [.minXMargin]; container.addSubview(open)
     }
 
+    /// Each tab scrolls. The contents used to be pinned to the top of a fixed
+    /// panel, so a tab that grew past about 520 pt simply had its last rows cut
+    /// off with no way to reach them -- and grouping the appearance settings
+    /// adds exactly that much.
     private func addTab(_ name: String, contents: NSStackView) {
         let item = NSTabViewItem(identifier: name); item.label = name
         let view = NSView(); item.view = view
+        let scroller = NSScrollView()
+        scroller.hasVerticalScroller = true; scroller.drawsBackground = false
+        scroller.autohidesScrollers = true; scroller.borderType = .noBorder
+        scroller.translatesAutoresizingMaskIntoConstraints = false
+        let document = SettingsDocumentView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroller.documentView = document
         contents.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(contents)
+        document.addSubview(contents)
+        view.addSubview(scroller)
         NSLayoutConstraint.activate([
-            contents.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 22),
-            contents.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22),
-            contents.topAnchor.constraint(equalTo: view.topAnchor, constant: 22)
+            scroller.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroller.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroller.topAnchor.constraint(equalTo: view.topAnchor),
+            scroller.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            document.widthAnchor.constraint(equalTo: scroller.widthAnchor),
+            contents.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 22),
+            contents.trailingAnchor.constraint(lessThanOrEqualTo: document.trailingAnchor, constant: -22),
+            contents.topAnchor.constraint(equalTo: document.topAnchor, constant: 22),
+            contents.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -22)
         ])
         tabs.addTabViewItem(item)
+    }
+
+    /// A titled branch: the heading, then its rows indented under it. Only the
+    /// two grid settings are grouped this way -- everything else applies
+    /// everywhere, so putting it under a heading of its own would imply a
+    /// distinction that is not there.
+    private func group(_ title: String, _ rows: [NSView]) -> NSStackView {
+        let container = NSStackView(); container.orientation = .vertical
+        container.alignment = .leading; container.spacing = 9
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        container.addArrangedSubview(label)
+
+        let body = NSStackView(); body.orientation = .vertical
+        body.alignment = .leading; body.spacing = 10
+        body.edgeInsets = NSEdgeInsets(top: 0, left: 22, bottom: 0, right: 0)
+        rows.forEach { body.addArrangedSubview($0) }
+        container.addArrangedSubview(body)
+        return container
     }
     private func stack() -> NSStackView {
         let view = NSStackView(); view.orientation = .vertical; view.alignment = .leading; view.spacing = 16
@@ -179,13 +224,19 @@ final class SettingsController: NSObject {
         button.tag = tag; button.state = value ? .on : .off
         return button
     }
-    private func sliderRow(_ title: String, tag: Int, value: Double, min: Double, max: Double, ticks: Int) -> NSStackView {
+    private func sliderRow(_ title: String, tag: Int, value: Double, min: Double, max: Double, ticks: Int, spoken: String? = nil) -> NSStackView {
         let row = NSStackView(); row.orientation = .horizontal; row.spacing = 12
         let label = NSTextField(labelWithString: title); label.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        // A plain NSSlider: it does not act on a scroll wheel, measured against
+        // line and pixel deltas in both axes, delivered both directly and
+        // through the window. What did move values by accident was the panel
+        // scrolling a few points under a stationary pointer, so the next click
+        // landed on a slider's track -- fixed by sizing the panel so no tab has
+        // to scroll.
         let slider = NSSlider(value: value, minValue: min, maxValue: max, target: self, action: #selector(sliderChanged(_:)))
         slider.tag = tag; slider.numberOfTickMarks = ticks; slider.allowsTickMarkValuesOnly = ticks > 0
         slider.isContinuous = true; slider.widthAnchor.constraint(equalToConstant: 320).isActive = true
-        slider.setAccessibilityLabel(title)
+        slider.setAccessibilityLabel(spoken ?? title)
         let number = NSTextField(labelWithString: "\(Int(value))"); number.widthAnchor.constraint(equalToConstant: 45).isActive = true
         valueLabels[tag] = number
         row.addArrangedSubview(label); row.addArrangedSubview(slider); row.addArrangedSubview(number)
@@ -203,17 +254,25 @@ final class SettingsController: NSObject {
     private func appearance() -> NSStackView {
         let view = stack(), p = store.state.preferences
         view.addArrangedSubview(heading("熟悉的 Launchpad，照你的習慣排列"))
-        view.addArrangedSubview(sliderRow("每頁欄數", tag: 0, value: Double(p.columns), min: 4, max: 10, ticks: 7))
-        view.addArrangedSubview(sliderRow("每頁列數", tag: 1, value: Double(p.rows), min: 3, max: 7, ticks: 5))
-        view.addArrangedSubview(sliderRow("資料夾欄數", tag: 4, value: Double(p.folderColumns), min: 3, max: 8, ticks: 6))
-        view.addArrangedSubview(sliderRow("資料夾列數", tag: 5, value: Double(p.folderRows), min: 2, max: 6, ticks: 5))
+        // The grid settings come in two sets that happen to have the same names,
+        // which read as one confusing list of six sliders. Splitting them by
+        // where they apply is what makes "每頁欄數" mean something.
+        view.addArrangedSubview(group("主畫面", [
+            sliderRow("每頁欄數", tag: 0, value: Double(p.columns), min: 4, max: 10, ticks: 7, spoken: "主畫面每頁欄數"),
+            sliderRow("每頁列數", tag: 1, value: Double(p.rows), min: 3, max: 7, ticks: 5, spoken: "主畫面每頁列數"),
+            checkbox("垂直捲動（取代左右分頁）", tag: 3, value: p.vertical),
+            checkbox("記住上次瀏覽的頁面", tag: 4, value: p.rememberPage)
+        ]))
+        view.addArrangedSubview(group("資料夾", [
+            sliderRow("每頁欄數", tag: 4, value: Double(p.folderColumns), min: 3, max: 8, ticks: 6, spoken: "資料夾每頁欄數"),
+            sliderRow("每頁列數", tag: 5, value: Double(p.folderRows), min: 2, max: 6, ticks: 5, spoken: "資料夾每頁列數"),
+            note("資料夾卡片會隨著行列數一起變大，間距維持不變。")
+        ]))
         view.addArrangedSubview(sliderRow("圖示大小", tag: 2, value: Double(p.iconSize), min: 48, max: 160, ticks: 29))
         view.addArrangedSubview(sliderRow("桌布模糊", tag: 3, value: p.blur, min: 0, max: 60, ticks: 0))
         view.addArrangedSubview(checkbox("顯示 App 與資料夾名稱", tag: 0, value: p.showNames))
         view.addArrangedSubview(checkbox("使用桌面背景圖片（關閉後改用半透明玻璃）", tag: 1, value: p.wallpaper))
         view.addArrangedSubview(checkbox("以視窗模式開啟", tag: 2, value: p.windowed))
-        view.addArrangedSubview(checkbox("垂直捲動（取代左右分頁）", tag: 3, value: p.vertical))
-        view.addArrangedSubview(checkbox("記住上次瀏覽的頁面", tag: 4, value: p.rememberPage))
         view.addArrangedSubview(checkbox("顯示通知數量（需要「輔助使用」權限，僅限 Dock 上的 App）", tag: 7, value: p.showBadges))
         view.addArrangedSubview(note("拖曳圖示可排序；拖到另一個圖示中央停留片刻可建立資料夾。Esc 返回或收起，⌘← / ⌘→ 換頁。設定會自動儲存。"))
         return view

@@ -41,6 +41,9 @@ final class TileView: NSView {
     let store: LauncherStore
     weak var actions: TileActions?
     static var drawCount = 0
+    /// Probe only: how many times each tile has repainted, so a burst can be
+    /// traced to the tiles involved rather than guessed at from a total.
+    static var drawLog: [String: Int] = [:]
     var iconSize: CGFloat
     var showsName: Bool
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
@@ -75,6 +78,13 @@ final class TileView: NSView {
         toolTip = store.title(id)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// The display this tile is painted on, so a cached icon is rasterised at
+    /// the pixel count actually used. Falls back to the main screen while the
+    /// tile is not in a window yet.
+    private var backingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
 
     var iconRect: NSRect {
         NSRect(x: (bounds.width - iconSize) / 2, y: max(5, (bounds.height - iconSize - (showsName ? 30 : 0)) / 2), width: iconSize, height: iconSize)
@@ -117,6 +127,7 @@ final class TileView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         TileView.drawCount += 1
+        if Probe.enabled { TileView.drawLog[id, default: 0] += 1 }
         let rect = iconRect
         if selected || groupReady {
             NSColor.white.withAlphaComponent(groupReady ? 0.26 : selected ? 0.19 : 0.065).setFill()
@@ -147,11 +158,11 @@ final class TileView: NSView {
                     let outline = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: small * 0.26, yRadius: small * 0.26)
                     outline.lineWidth = 1; outline.stroke()
                 } else {
-                    store.icon(member).draw(in: box, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+                    drawIcon(member, in: box, fraction: 1)
                 }
             }
         } else {
-            store.icon(id).draw(in: rect, from: .zero, operation: .sourceOver, fraction: dragging ? 0.45 : 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+            drawIcon(id, in: rect, fraction: dragging ? 0.45 : 1)
             NSGraphicsContext.restoreGraphicsState()
         }
         if let badge = store.badge(id) { drawBadge(badge, over: rect) }
@@ -164,6 +175,20 @@ final class TileView: NSView {
             // leave barely a word visible.
             let width = min(bounds.width - 6, max(iconSize * 1.9, 118))
             (store.title(id) as NSString).draw(in: NSRect(x: (bounds.width - width) / 2, y: rect.maxY + 7, width: width, height: 20), withAttributes: Self.nameAttributes)
+        }
+    }
+
+    /// Prefers the flattened copy, which is already at the exact pixel size and
+    /// so needs no resampling. Until it exists the original is drawn, which is
+    /// what the tile did before there was a cache at all -- same picture, just
+    /// the slower way of getting it.
+    private func drawIcon(_ id: String, in box: NSRect, fraction: CGFloat) {
+        if let flat = store.flatIcon(id, points: box.width, scale: backingScale) {
+            flat.draw(in: box, from: .zero, operation: .sourceOver, fraction: fraction,
+                      respectFlipped: true, hints: [.interpolation: NSImageInterpolation.none])
+        } else {
+            store.icon(id).draw(in: box, from: .zero, operation: .sourceOver, fraction: fraction,
+                                respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
         }
     }
 
@@ -364,7 +389,6 @@ final class PlainFieldEditor: NSTextView {
 
     /// Search input is literal and never completed from external sources.
     override func complete(_ sender: Any?) {}
-
     override func menu(for event: NSEvent) -> NSMenu? { nil }
 }
 

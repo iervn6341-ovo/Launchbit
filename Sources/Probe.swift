@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import QuartzCore
 
 /// Opt-in timing for the interaction paths that users report as stuttering.
@@ -30,6 +31,7 @@ enum Probe {
     private static var watching = false
     private static var lastTick = CACurrentMediaTime()
     private static var lastDraws = 0
+    private static var lastMemoryReport = CACurrentMediaTime()
     @MainActor static func startStallWatch() {
         guard enabled, !watching else { return }
         watching = true
@@ -40,11 +42,30 @@ enum Probe {
                 let gap = (now - lastTick) * 1000
                 lastTick = now
                 let draws = TileView.drawCount
-                if gap > 20 { note(String(format: "STALL %.0f ms (%d tile draws)", gap, draws - lastDraws)) }
+                if gap > 20 { note(String(format: "STALL %.0f ms (%d tile draws, %.0f MB)", gap, draws - lastDraws, footprintMB())) }
                 lastDraws = draws
+                if now - lastMemoryReport > 30 { lastMemoryReport = now; memory("heartbeat") }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// The process's own physical footprint -- the number Activity Monitor
+    /// shows -- so a report of "it is using 160 MB" can be tied to what the
+    /// launcher was doing at the time.
+    static func footprintMB() -> Double {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+            }
+        }
+        return result == 0 ? Double(info.ri_phys_footprint) / 1_048_576 : -1
+    }
+
+    static func memory(_ label: String) {
+        guard enabled else { return }
+        note(String(format: "memory %@: %.1f MB", label, footprintMB()))
     }
 
     @discardableResult

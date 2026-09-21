@@ -285,7 +285,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     func show() {
         guard !isVisible else { window.makeKeyAndOrderFront(nil); return }
         Probe.startStallWatch()
-        Probe.note("show")
+        Probe.memory("at show")
         store.refreshBadges()
         startBadgePolling()
         visibilityToken += 1
@@ -338,6 +338,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     func hide(deactivate: Bool = true, launching appID: String? = nil) {
         guard isVisible else { return }
         badgeTimer?.invalidate(); badgeTimer = nil
+        Probe.memory("at hide")
         if isDraggingItem { finishInterruptedDrag() }
         visibilityToken += 1
         let token = visibilityToken
@@ -600,11 +601,38 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         return NSRect(x: CGFloat(activePage - 1) * width, y: 0, width: width * 3, height: max(grid.bounds.height, 1))
     }
 
+    /// Rasterises the tiles just off the edge of the current page, a few at a
+    /// time, while nothing else is happening. Without it the first turn of the
+    /// wheel has to draw the whole incoming page inside the paging animation --
+    /// measured at 85 ms on the folder card, which is the hitch on the first
+    /// page change and only the first. Spread over run-loop turns it never lands
+    /// as a single stall, and the reach is the same one page either side that
+    /// the stale-icon flush already uses, so it costs no more memory than
+    /// paging there would have.
     private func flushStaleTiles() {
         let reach = tileInterestRect
         for tile in tiles where tile.iconsAreStale && tile.frame.intersects(reach) {
             tile.iconsAreStale = false
             tile.needsDisplay = true
+        }
+        cullDistantTiles(reach)
+    }
+
+    /// AppKit repaints the whole document subtree on every frame of a paging
+    /// animation, including the pages nowhere near the viewport -- all 62 tiles
+    /// of a five-page folder, about 25 times, for a turn that shows 15 of them.
+    /// None of the layer redraw policies stop it. A hidden view is not drawn at
+    /// all, which does, and it costs nothing: the reach is the same page either
+    /// side that the stale-icon flush already uses, so the incoming page is
+    /// always visible before the animation starts.
+    private func cullDistantTiles(_ reach: NSRect) {
+        // Never while something is being dragged: a tile in flight sits wherever
+        // the pointer is, including over a page it does not belong to yet, and
+        // hiding it mid-drag would make it vanish from under the cursor.
+        guard !vertical, !isDraggingItem else { return }
+        for tile in tiles {
+            let wanted = tile.frame.intersects(reach)
+            if tile.isHidden == wanted { tile.isHidden = !wanted }
         }
     }
 
@@ -623,7 +651,10 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         render(animateReorder: preserveTiles)
         // A rename, alias or folder-membership edit changes what existing tiles
         // draw without changing the item list. Repaint instead of rebuilding.
-        if !preserveTiles { for tile in rootTiles + cardTiles { tile.refreshMetadata() } }
+        if !preserveTiles {
+            Probe.note("refresh: repainting \(rootTiles.count + cardTiles.count) tiles via refreshMetadata")
+            for tile in rootTiles + cardTiles { tile.refreshMetadata() }
+        }
     }
 
     private func flushPendingRefresh() {
@@ -720,6 +751,29 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         grid.wantsLayer = true
         if !vertical { setPageOffset(CGFloat(activePage) * availableWidth, animated: false) }
         let icon = min(CGFloat(prefs.iconSize), cellWidth - 32, cellHeight - 40)
+        // The two sizes tiles actually paint: the icon itself, and the nine
+        // small copies inside a folder's preview. Telling the store now means
+        // the flattening happens while nothing is moving rather than inside the
+        // first page turn. The geometry here matches TileView.draw.
+        let tileIcon = max(40, icon)
+        // Only what is on screen, plus the level underneath and everything the
+        // folders here would show if they were opened. Flattening all 147
+        // discovered apps instead cost 41 MB, most of it for icons that are
+        // never drawn in the same breath.
+        //
+        // A folder tile paints nine of its members, so those count as on screen
+        // too -- without them the prune dropped exactly the previews it had just
+        // flattened, and they were rebuilt on the next draw.
+        var working = Set(all).union(store.state.order)
+        for id in working where store.state.folders[id] != nil {
+            working.formUnion(store.visibleApps(in: id).prefix(9))
+        }
+        store.keepRasters(for: working)
+        // Flattening every folder's contents ahead of time was tried and taken
+        // out again: with most apps filed away it reached 43 MB, and the work it
+        // saved is already covered by flushing during the open animation.
+        store.prewarmRasters([(all, [tileIcon, tileIcon * 0.215])],
+                             scale: window.backingScaleFactor)
         if rebuild {
             for (index, id) in all.enumerated() {
                 // Load icons before movement begins, including the next page.
@@ -894,6 +948,17 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.28
     }
 
+    /// Paging moves the clip view, and that is not an accident of the old code.
+    ///
+    /// Driving it through NSClipView's animator redraws the document's whole
+    /// subtree on every frame -- measured at 415 tile repaints for one swipe --
+    /// so it is tempting to hold the viewport still and carry the grid across on
+    /// its layer instead, which the compositor does for nothing. Recorded at
+    /// 60 fps, that turns out to be unusable: AppKit does not render the part of
+    /// the document outside the viewport, so the outgoing page slides away over
+    /// an empty card for about 230 ms and the incoming one appears in place with
+    /// no motion at all. Committing the scroll first has the mirror problem.
+    /// Continuous motion here needs a continuously moving viewport.
     private func setPageOffset(_ offset: CGFloat, animated: Bool) {
         pageAnimationToken += 1
         let token = pageAnimationToken
@@ -901,6 +966,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         let origin = NSPoint(x: offset, y: 0)
         let duration = pageAnimationDuration
         isPaging = animated && duration > 0 && abs(clip.bounds.origin.x - offset) > 0.5
+        store.rasterDripPaused = isPaging
         guard isPaging else {
             clip.scroll(to: origin); scroll.reflectScrolledClipView(clip)
             return
@@ -920,6 +986,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
             DispatchQueue.main.async {
                 guard let self, token == self.pageAnimationToken else { return }
                 self.isPaging = false
+                self.store.rasterDripPaused = false
                 self.scroll.reflectScrolledClipView(self.scroll.contentView)
                 self.flushPendingRefresh()
             }
@@ -991,17 +1058,39 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        // Half-typed 注音 is not a search term. Re-rendering on every keystroke
+        // of a composition threw the grid away and back for symbols the user
+        // never meant to search for; the commit fires this again with the real
+        // characters.
+        if isComposing { return }
         folder = nil; page = 0; selectedID = items.first
         render()
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        // AppKit only sends these once composition has committed, but a field
+        // editor that still holds marked text would mean the input method is
+        // mid-word -- leave it alone in that case too.
+        if textView.hasMarkedText() { return false }
         if selector == #selector(NSResponder.insertNewline(_:)) { activateSelection(); return true }
         if selector == #selector(NSResponder.cancelOperation(_:)) { escape(); return true }
         return false
     }
 
+    /// True while an input method is mid-composition in the search box -- 注音
+    /// or pinyin keystrokes that have not been committed to a character yet.
+    private var isComposing: Bool {
+        (search.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+    }
+
     private func handleKey(_ event: NSEvent) -> Bool {
         settleFolderTransition()
+        // While an input method is composing, the keyboard belongs to it. This
+        // monitor runs ahead of the field editor, so without this the Return
+        // that commits a character was read as "launch the selected app" and the
+        // launcher opened whatever the grid happened to be highlighting. The
+        // arrows, Escape and the number keys pick candidates and cancel
+        // composition, so the whole keyboard has to go through, not just Return.
+        if isComposing { return false }
         let command = event.modifierFlags.contains(.command)
         if openingSettings {
             if event.keyCode == 53 || (command && event.charactersIgnoringModifiers == ",") {
@@ -1045,10 +1134,27 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     private func activateSelection() {
         if let id = selectedID ?? items.dropFirst(activePage * capacity).first { activate(id) }
     }
+    /// Escape steps back out one layer at a time rather than doing one thing.
+    /// With a search running the arrow keys belong to the field editor -- they
+    /// move the caret through what was typed -- so there has to be a way out of
+    /// the box that does not also throw the results away. The first Escape hands
+    /// the keyboard back to the grid with the results still up, and only the
+    /// second clears the search.
     private func escape() {
-        if folder != nil { closeFolder() }
-        else if !query.isEmpty { search.stringValue = ""; selectedID = nil; page = 0; render() }
-        else { hide() }
+        if folder != nil { closeFolder(); return }
+        if !query.isEmpty && window.firstResponder is NSTextView { leaveSearch(); return }
+        if !query.isEmpty { search.stringValue = ""; selectedID = nil; page = 0; render(); return }
+        hide()
+    }
+
+    /// Hands the keyboard back to the grid, leaving the query and its results
+    /// alone. Restoring the refusal matters: without it the box takes focus back
+    /// the moment anything makes it first responder again.
+    private func leaveSearch() {
+        window.makeFirstResponder(root)
+        search.refusesFirstResponder = true
+        if selectedID == nil { selectedID = items.first }
+        updateSelection()
     }
     /// `insideFolder` is true for the grid itself, which while a folder is open
     /// lives inside the card.
@@ -1138,14 +1244,27 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     private static let folderCurve = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
-    /// The card springs open and settles; closing is a shorter squash. Both are
-    /// longer than the flat 0.14 s ease they replace, which is what makes the
-    /// motion readable -- a bounce has to have room to overshoot and come back.
-    /// Nothing waits on them: every click calls settleFolderTransition() first,
-    /// so a hammered folder still responds on the frame it is clicked.
-    private static let folderOpenDuration: CFTimeInterval = 0.42
-    private static let folderCloseDuration: CFTimeInterval = 0.26
+    /// The card grows a little and fades in; closing is the same move reversed.
+    /// Nothing waits on either: every click calls settleFolderTransition()
+    /// first, so a hammered folder still responds on the frame it is clicked.
+    private static let folderOpenDuration: CFTimeInterval = 0.36
+    private static let folderCloseDuration: CFTimeInterval = 0.24
     private static let folderFadeDuration: CFTimeInterval = 0.17
+
+    /// The card and the apps inside it scale together -- they have to, or the
+    /// gap between the apps and the card's edge would move independently, which
+    /// is the drift this used to have. That also means the travel here IS the
+    /// padding swing: the card starting at 0.88 dragged the 46 pt inner padding
+    /// down to 40 and back, and the 18% overshoot then pushed it past 47 before
+    /// settling. Read as one block that is exactly the "the padding suddenly
+    /// grows" people notice. The move it wants to be is a small grow and a fade,
+    /// so the travel is short and the spring is damped nearly flat -- what is
+    /// left of the overshoot is under a tenth of a point of padding.
+    private static let folderOpenScale: CGFloat = 0.94
+    private static let folderNestedOpenScale: CGFloat = 0.97
+    /// nonisolated because the spring sampler below is a pure function and is
+    /// not bound to the main actor.
+    nonisolated private static let folderOpenDamping: CGFloat = 0.72
 
     /// Scaling a layer about its centre. AppKit keeps a backing layer's anchor
     /// point in the corner, so a plain `transform.scale` slides the card across
@@ -1160,20 +1279,51 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     /// A damped spring, sampled into keyframes. CASpringAnimation would cover a
     /// plain scalar, but the centring above means every step is a whole matrix,
     /// so the curve is evaluated here: the standard underdamped response, which
-    /// overshoots by about 18% of the distance travelled at this damping and
-    /// then settles.
-    private static func springFrames(from start: CGFloat, to end: CGFloat, size: CGSize,
-                                     damping: CGFloat = 0.48, frequency: CGFloat = 3.1,
-                                     duration: CFTimeInterval) -> [NSValue] {
+    /// at this damping overshoots by under 4% of the distance travelled and then
+    /// settles -- enough to keep the arrival from reading as a hard stop,
+    /// without the card visibly springing past its own edges.
+    private static func springScales(from start: CGFloat, to end: CGFloat,
+                                     damping: CGFloat = folderOpenDamping, frequency: CGFloat = 3.1,
+                                     duration: CFTimeInterval) -> [CGFloat] {
         let steps = 48
         let omega = 2 * .pi * frequency
         let damped = omega * (1 - damping * damping).squareRoot()
         return (0...steps).map { step in
-            guard step < steps else { return NSValue(caTransform3D: centeredScale(end, size)) }
+            guard step < steps else { return end }
             let t = CGFloat(step) / CGFloat(steps) * CGFloat(duration)
             let envelope = exp(-damping * omega * t) * (cos(damped * t) + (damping * omega / damped) * sin(damped * t))
-            return NSValue(caTransform3D: centeredScale(end - (end - start) * envelope, size))
+            return end - (end - start) * envelope
         }
+    }
+
+    private static func springFrames(from start: CGFloat, to end: CGFloat, size: CGSize,
+                                     damping: CGFloat = folderOpenDamping, frequency: CGFloat = 3.1,
+                                     duration: CFTimeInterval) -> [NSValue] {
+        springScales(from: start, to: end, damping: damping, frequency: frequency, duration: duration)
+            .map { NSValue(caTransform3D: centeredScale($0, size)) }
+    }
+
+    /// A corner radius and a border width are layer properties, so a transform
+    /// scales what they draw: at 0.86 the card's 32 pt corners came in at 27.5
+    /// and its hairline at 0.86 px, and the overshoot pushed both the other way
+    /// again. The outline breathing in and out is the twitch. Dividing the two
+    /// through by the same spring keeps what lands on screen constant.
+    private func counterScale(_ layer: CALayer, _ scales: [CGFloat], duration: CFTimeInterval) {
+        for (key, value) in [("cornerRadius", layer.cornerRadius), ("borderWidth", layer.borderWidth)]
+        where value > 0 {
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = scales.map { value / max($0, 0.01) }
+            animation.calculationMode = .cubic
+            animation.duration = duration
+            animation.fillMode = .both
+            animation.isRemovedOnCompletion = false
+            layer.add(animation, forKey: "counter-" + key)
+        }
+    }
+
+    private func clearCounterScale(_ layer: CALayer?) {
+        layer?.removeAnimation(forKey: "counter-cornerRadius")
+        layer?.removeAnimation(forKey: "counter-borderWidth")
     }
 
     /// The size the card was actually showing when a new click cut its animation
@@ -1184,7 +1334,9 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
 
     private func springIn(_ view: NSView, from: CGFloat, delay: CFTimeInterval = 0) -> CAAnimation {
         let animation = CAKeyframeAnimation(keyPath: "transform")
-        animation.values = Self.springFrames(from: from, to: 1, size: view.bounds.size, duration: Self.folderOpenDuration)
+        let scales = Self.springScales(from: from, to: 1, duration: Self.folderOpenDuration)
+        if let layer = view.layer { counterScale(layer, scales, duration: Self.folderOpenDuration) }
+        animation.values = scales.map { NSValue(caTransform3D: Self.centeredScale($0, view.bounds.size)) }
         animation.calculationMode = .cubic
         animation.duration = Self.folderOpenDuration
         animation.beginTime = delay
@@ -1193,11 +1345,33 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         return animation
     }
 
-    /// Closing puffs the card out a little before it drops away -- the same
-    /// squash that makes the opening bounce read, run in reverse.
+    /// Closing is the opening read backwards: the card eases out a fraction and
+    /// then fades away as it shrinks. The puff used to reach 1.035 and the drop
+    /// used to go to 0.88, which pumped the inner padding by about 7 pt on the
+    /// way out -- the same complaint as the opening, in reverse. Both ends are
+    /// pulled in so the fade carries the exit instead.
     private func squashOut(_ view: NSView, from start: CGFloat) -> CAAnimation {
         let animation = CAKeyframeAnimation(keyPath: "transform")
-        animation.values = [start, min(1.035, start + 0.06), 0.88].map { NSValue(caTransform3D: Self.centeredScale($0, view.bounds.size)) }
+        let scales: [CGFloat] = [start, min(1.012, start + 0.02), 0.95]
+        if let layer = view.layer {
+            clearCounterScale(layer)
+            // The counterweights have to be interpolated exactly like the
+            // transform they cancel -- same key times, same per-segment easing,
+            // same calculation mode -- or the two curves part company between
+            // keyframes and the outline drifts anyway.
+            for (key, value) in [("cornerRadius", layer.cornerRadius), ("borderWidth", layer.borderWidth)]
+            where value > 0 {
+                let counter = CAKeyframeAnimation(keyPath: key)
+                counter.values = scales.map { value / max($0, 0.01) }
+                counter.keyTimes = [0, 0.3, 1]
+                counter.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
+                counter.calculationMode = .cubic
+                counter.duration = Self.folderCloseDuration
+                counter.fillMode = .forwards; counter.isRemovedOnCompletion = false
+                layer.add(counter, forKey: "counter-" + key)
+            }
+        }
+        animation.values = scales.map { NSValue(caTransform3D: Self.centeredScale($0, view.bounds.size)) }
         animation.keyTimes = [0, 0.3, 1]
         animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
         animation.calculationMode = .cubic
@@ -1268,17 +1442,21 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     private func animateFolderOpen(fromRoot: Bool) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let token = beginFolderTransition()
-        // The card springs up from noticeably smaller -- the old 1.5% was too
-        // little to see -- and its contents follow a beat later and from a touch
-        // further back. That lag is what reads as weight rather than a zoom.
         folderPanel.layer?.removeAnimation(forKey: "folder-transition")
         // Stepping into a nested folder keeps the same card on screen, so it
-        // starts much closer to full size -- there is no arrival to sell, only a
-        // change of contents.
-        let opening = interruptedCardScale ?? (fromRoot ? 0.86 : 0.94)
-        folderPanel.layer?.add(group(springIn(folderPanel, from: opening), folderFade(0.1, 1)), forKey: "folder-transition")
+        // starts closer still to full size -- there is no arrival to sell, only
+        // a change of contents.
+        let opening = interruptedCardScale ?? (fromRoot ? Self.folderOpenScale : Self.folderNestedOpenScale)
+        let rise = springIn(folderPanel, from: opening)
+        folderPanel.layer?.add(group(rise, folderFade(0.1, 1)), forKey: "folder-transition")
         cardScroll.layer?.removeAnimation(forKey: "folder-transition")
-        cardScroll.layer?.add(group(springIn(cardScroll, from: min(1, opening + 0.04), delay: 0.035),
+        // The grid must ride the card's scale exactly. It is a sibling view, not
+        // a child, so any difference between the two -- a head start, a lag --
+        // shows up as the gap between the apps and the card's edge opening up
+        // mid-flight and then closing again as they converge. At the overshoot
+        // that was about 17 pt of padding appearing and disappearing. Only the
+        // fade is still staggered; opacity costs no geometry.
+        cardScroll.layer?.add(group(springIn(cardScroll, from: opening),
                                     folderFade(0, 1, delay: 0.035)), forKey: "folder-transition")
         for view in [folderTitle, folderBack, dots] as [NSView] where !view.isHidden {
             view.layer?.removeAnimation(forKey: "folder-transition")
@@ -1296,6 +1474,15 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
             rootScroll.layer?.add(group(folderFade(1, Self.backdropAlpha, duration: 0.26)), forKey: "folder-transition")
             setBackdropBlur(true, animated: true)
         }
+        // The card's travel is on the render server from here, so the main
+        // thread is free for the length of the animation. Spend it flattening
+        // this folder's icons, which is the work the first page turn would
+        // otherwise have to do while it is trying to scroll.
+        // Capped at the length of the animation. The card's travel is not
+        // waiting on the main thread, and the alternative is leaving the
+        // remainder for the first page turn -- which is, unlike this, a
+        // main-thread animation that the user watches stutter.
+        Probe.time("    flushRasters") { store.flushRasters(within: Self.folderOpenDuration) }
         finishFolderTransition(token, after: Self.folderOpenSettle)
     }
 
@@ -1352,6 +1539,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         folderTransitionCleanupWorkItem = nil
         for view in [folderPanel, cardScroll, rootScroll, folderTitle, folderBack, dots] as [NSView] {
             view.layer?.removeAnimation(forKey: "folder-transition")
+            clearCounterScale(view.layer)
         }
         // Cancelling the cleanup leaves whatever the interrupted animation had
         // un-hidden on screen, so restore the resting state here as well.
@@ -1369,6 +1557,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
             for view in [self.folderPanel, self.cardScroll, self.rootScroll, self.folderTitle,
                          self.folderBack, self.dots] as [NSView] {
                 view.layer?.removeAnimation(forKey: "folder-transition")
+                self.clearCounterScale(view.layer)
             }
             // The card and its grid were un-hidden to animate away; put them back
             // to whatever the current level calls for. The backdrop's blur is

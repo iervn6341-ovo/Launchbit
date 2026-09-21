@@ -11,6 +11,15 @@ final class LauncherStore {
     private(set) var isScanning = false
     private(set) var lastScan = Date.distantPast
     private var icons: [String: NSImage] = [:]
+    /// Icons drawn flat, at exactly the size they are painted.
+    ///
+    /// NSWorkspace hands back an image carrying every representation the bundle
+    /// ships, so drawing one at an arbitrary size resamples it on the spot --
+    /// measured at 74 to 126 ms per page turn inside a folder, three quarters of
+    /// everything the turn spends drawing. Rasterising once and blitting after
+    /// that turns the same work into a copy.
+    private var rasterIcons: [RasterKey: NSImage] = [:]
+    private struct RasterKey: Hashable { let id: String; let pixels: Int }
     private var pendingIcons = Set<String>()
     private let iconQueue = DispatchQueue(label: "local.launchbit.icons", qos: .utility)
     private let placeholderIcon = NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil)!
@@ -204,10 +213,214 @@ final class LauncherStore {
                 self.pendingIcons.remove(id)
                 guard self.apps[id] == record else { return }
                 self.icons[id] = image
+                self.rasterIcons = self.rasterIcons.filter { $0.key.id != id }
+                self.decodeQueue.append(id); self.dripDecoding()
                 self.onIconChange?(id)
             }
         }
         return placeholderIcon
+    }
+
+    /// The icon for `id` flattened to the exact size it will be drawn at, so the
+    /// draw is a blit rather than a resample. `points` is the edge in points and
+    /// `scale` the display's backing factor; a different size is a different
+    /// entry, which is what lets the folder previews' nine small copies live
+    /// alongside the full-size one.
+    ///
+    /// The placeholder is never cached -- it is what `icon` returns while the
+    /// real one is still being read, and caching it would freeze that in.
+    /// nil while the flat copy does not exist yet. Flattening one costs about
+    /// 14 ms, so doing it on demand inside the first draw of a 63-app folder was
+    /// a third of a second of freeze; the caller paints the original this once
+    /// and the drip below has the flat copy ready before anything scrolls.
+    func flatIcon(_ id: String, points: CGFloat, scale: CGFloat) -> NSImage? {
+        let pixels = Int((points * max(scale, 1)).rounded())
+        guard pixels > 0, icons[id] != nil else { return nil }
+        let key = RasterKey(id: id, pixels: pixels)
+        if let cached = rasterIcons[key] { return cached }
+        if rasterQueued.insert(key).inserted { rasterQueue.append((id, points)); dripRasters() }
+        return nil
+    }
+
+    func icon(_ id: String, points: CGFloat, scale: CGFloat) -> NSImage {
+        let pixels = Int((points * max(scale, 1)).rounded())
+        guard pixels > 0, icons[id] != nil else { return icon(id) }
+        let key = RasterKey(id: id, pixels: pixels)
+        if let cached = rasterIcons[key] { return cached }
+        let source = icon(id)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return source }
+        rep.size = NSSize(width: points, height: points)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        source.draw(in: NSRect(x: 0, y: 0, width: points, height: points), from: .zero,
+                    operation: .sourceOver, fraction: 1, respectFlipped: false,
+                    hints: [.interpolation: NSImageInterpolation.high])
+        NSGraphicsContext.restoreGraphicsState()
+        let flat = NSImage(size: NSSize(width: points, height: points))
+        flat.addRepresentation(rep)
+        rasterIcons[key] = flat
+        return flat
+    }
+
+    // Read-only, for the memory and paging probes; nothing in the app reads them.
+    var rasterPending: Int { rasterQueue.count }
+
+    /// Roughly what the flattened icons are holding, for the memory probe.
+    var rasterIconBytes: Int {
+        rasterIcons.keys.reduce(0) { $0 + $1.pixels * $1.pixels * 4 }
+    }
+
+    var rasterIconSummary: String {
+        let byPixels = Dictionary(grouping: rasterIcons.keys, by: { $0.pixels })
+        return byPixels.sorted { $0.key > $1.key }
+            .map { "\($0.value.count) at \($0.key)px = \(String(format: "%.1f", Double($0.value.count * $0.key * $0.key * 4) / 1_048_576)) MB" }
+            .joined(separator: ", ")
+    }
+
+    /// Flattening every icon costs about 14 ms each, so doing a folder's worth
+    /// on demand turned the first open into a 700 ms freeze -- the same work as
+    /// before, just collected into one place instead of spread over the page
+    /// turns. This does it ahead of time, a few milliseconds per run-loop turn,
+    /// while the launcher is idle in the Dock, so it never lands as a stall.
+    /// The first time an icon is drawn, its bundle's .icns is decoded: measured
+    /// at about 8 of the 11 ms a first flatten costs, against 3 ms for every
+    /// flatten after it. Doing it here, once, while the launcher is idle in the
+    /// Dock, is what keeps the flattening of a freshly opened folder short
+    /// enough to finish before the first page turn. Nothing is kept -- the
+    /// pixels go into a one-pixel scratch and are thrown away.
+    private var decodeQueue: [String] = []
+    private var decoding = false
+    private static let decodeScratch = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8, samplesPerPixel: 4,
+        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+
+    private func dripDecoding() {
+        guard !decoding, !decodeQueue.isEmpty, let scratch = Self.decodeScratch else { return }
+        decoding = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.decoding = false
+            let deadline = Date().addingTimeInterval(0.008)
+            while Date() < deadline, let id = self.decodeQueue.popLast() {
+                guard let image = self.icons[id] else { continue }
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: scratch)
+                image.draw(in: NSRect(x: 0, y: 0, width: 1, height: 1), from: .zero,
+                           operation: .copy, fraction: 1, respectFlipped: false,
+                           hints: [.interpolation: NSImageInterpolation.high])
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            self.dripDecoding()
+        }
+    }
+
+    /// Set while the clip view is animating across a page. That animation is
+    /// driven from the main thread and redraws as it goes, so flattening work
+    /// landing in the middle of it is exactly the stutter this cache exists to
+    /// remove. A folder opening is a Core Animation transform on the render
+    /// server, which main-thread work cannot disturb, so it does not pause.
+    var rasterDripPaused = false {
+        didSet { if !rasterDripPaused { dripRasters() } }
+    }
+
+    private var rasterQueue: [(id: String, points: CGFloat)] = []
+    private var rasterQueued: Set<RasterKey> = []
+    private var rasterScale: CGFloat = 2
+    private var rasterDripping = false
+    private var rasterSizes: [CGFloat] = []
+
+    /// render() runs often and the sizes rarely change, so a repeat call with
+    /// the same geometry is ignored. Without that the queue was rebuilt on every
+    /// render and the drip never drained.
+    /// `groups` pairs a set of ids with the sizes those ids get drawn at: the
+    /// grid on screen at its size, and the contents of its folders at the size
+    /// they will be drawn at once a card opens. Doing the folders here, while
+    /// nothing is moving, is what keeps the first page turn inside a freshly
+    /// opened folder as cheap as every turn after it.
+    func prewarmRasters(_ groups: [(ids: [String], points: [CGFloat])], scale: CGFloat) {
+        let scale = max(scale, 1)
+        // Keep every size still in use rather than emptying the cache whenever
+        // the set changes. The root grid and an open folder draw at different
+        // sizes, so clearing on change meant each folder open threw away
+        // everything -- including the copies flattened ahead of time for that
+        // very folder -- and flattened them again inside the first page turn.
+        let sizes = groups.flatMap(\.points).sorted()
+        if sizes != rasterSizes || scale != rasterScale {
+            rasterSizes = sizes; rasterScale = scale
+            let wanted = Set(sizes.map { Int(($0 * scale).rounded()) })
+            rasterIcons = rasterIcons.filter { wanted.contains($0.key.pixels) }
+            rasterQueued = rasterQueued.filter { wanted.contains($0.pixels) }
+            rasterQueue.removeAll { !wanted.contains(Int(($0.points * scale).rounded())) }
+        }
+        for group in groups {
+            for points in group.points where points > 0 {
+                let key = { RasterKey(id: $0, pixels: Int((points * scale).rounded())) }
+                for id in group.ids where icons[id] != nil && rasterIcons[key(id)] == nil
+                    && rasterQueued.insert(key(id)).inserted {
+                    rasterQueue.append((id, points))
+                }
+            }
+        }
+        dripRasters()
+    }
+
+    /// Flattens what is already queued, right now, up to `seconds`.
+    ///
+    /// Called while a folder card is animating open. That animation is a Core
+    /// Animation transform running on the render server, so it does not care
+    /// what the main thread is doing -- which makes it the one window where this
+    /// work is free. Doing it here instead of leaving it to the drip is what
+    /// stops the first page turn being the slow one: the turn is driven from the
+    /// main thread, so anything still outstanding when it starts is stutter.
+    /// It also stops the moment the user does anything. A click or a scroll
+    /// waiting in the queue means the main thread is wanted elsewhere, and the
+    /// drip will finish whatever is left; without this the cap alone could hold
+    /// the thread for the better part of half a second on a large folder.
+    private static let interrupting: NSEvent.EventTypeMask =
+        [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel, .magnify, .swipe]
+
+    @discardableResult
+    func flushRasters(within seconds: TimeInterval) -> Int {
+        let deadline = Date().addingTimeInterval(seconds)
+        var done = 0
+        while Date() < deadline,
+              NSApp.nextEvent(matching: Self.interrupting, until: .distantPast,
+                              inMode: .default, dequeue: false) == nil,
+              let next = rasterQueue.popLast() {
+            rasterQueued.remove(RasterKey(id: next.id, pixels: Int((next.points * rasterScale).rounded())))
+            _ = icon(next.id, points: next.points, scale: rasterScale)
+            done += 1
+        }
+        return done
+    }
+
+    /// Drops flattened icons for anything not in `ids` -- the tiles the launcher
+    /// is currently showing, plus the level underneath. Closing a folder of 63
+    /// apps gives its 17 MB back.
+    func keepRasters(for ids: Set<String>) {
+        rasterIcons = rasterIcons.filter { ids.contains($0.key.id) }
+        rasterQueued = rasterQueued.filter { ids.contains($0.id) }
+        rasterQueue.removeAll { !ids.contains($0.id) }
+    }
+
+    private func dripRasters() {
+        guard !rasterDripping, !rasterDripPaused, !rasterQueue.isEmpty else { return }
+        rasterDripping = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.rasterDripping = false
+            let deadline = Date().addingTimeInterval(0.012)
+            // The deadline is checked before taking work, never after: popping
+            // first and then giving up would quietly drop that icon.
+            while Date() < deadline, let next = self.rasterQueue.popLast() {
+                self.rasterQueued.remove(RasterKey(id: next.id, pixels: Int((next.points * self.rasterScale).rounded())))
+                _ = self.icon(next.id, points: next.points, scale: self.rasterScale)
+            }
+            self.dripRasters()
+        }
     }
 
     /// Pulls every discovered icon into the cache while the launcher is still
