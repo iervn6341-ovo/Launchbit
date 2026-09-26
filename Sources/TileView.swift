@@ -90,6 +90,35 @@ final class TileView: NSView {
         NSRect(x: (bounds.width - iconSize) / 2, y: max(5, (bounds.height - iconSize - (showsName ? 30 : 0)) / 2), width: iconSize, height: iconSize)
     }
 
+    /// The name label's frame when shown -- the icon is narrower than this
+    /// (iconSize vs. up to 1.9x that), so the two rects sit one above the
+    /// other with different widths. Shared with draw(_:), which draws the
+    /// title in exactly this rect.
+    var nameLabelRect: NSRect {
+        let width = min(bounds.width - 6, max(iconSize * 1.9, 118))
+        return NSRect(x: (bounds.width - width) / 2, y: iconRect.maxY + 7, width: width, height: 20)
+    }
+
+    /// What actually counts as hitting this tile for a click: the icon itself
+    /// (its rounded-corner box, exactly -- no padding around it) or the name
+    /// label underneath it when shown. The rest of the cell -- cellWidth/
+    /// cellHeight are `iconSize + 96`/`+ 70` in LauncherController.render()
+    /// -- is spacing that keeps neighbouring tiles apart. It reads as blank
+    /// canvas, but a tile's frame fills its whole cell, so without this a
+    /// click there still landed on the tile underneath and opened it.
+    ///
+    /// Deliberately two separate contains() checks rather than
+    /// `iconRect.union(nameLabelRect)`: union() returns the bounding box of
+    /// both rects, not their combined footprint, and the label is wider than
+    /// the icon -- so a unioned rect stretched hit-testing out to the label's
+    /// full width even at the icon's own (narrower) height. That let a click
+    /// well to the side of the icon -- past the edge of the highlight
+    /// draw(_:) paints around it -- still open it, which is the "選取框右邊
+    /// 一點點一樣可以點開" complaint.
+    func hitRect(contains point: NSPoint) -> Bool {
+        iconRect.contains(point) || (showsName && nameLabelRect.contains(point))
+    }
+
     /// True when any of `ids` is drawn by this tile, directly or as one of the
     /// nine members previewed inside a folder.
     func dependsOnIcon(in ids: Set<String>) -> Bool {
@@ -173,8 +202,7 @@ final class TileView: NSView {
             // between them at any cell width.
             // The floor matters at the smallest icon sizes, where 1.9x would
             // leave barely a word visible.
-            let width = min(bounds.width - 6, max(iconSize * 1.9, 118))
-            (store.title(id) as NSString).draw(in: NSRect(x: (bounds.width - width) / 2, y: rect.maxY + 7, width: width, height: 20), withAttributes: Self.nameAttributes)
+            (store.title(id) as NSString).draw(in: nameLabelRect, withAttributes: Self.nameAttributes)
         }
     }
 
@@ -233,7 +261,7 @@ final class TileView: NSView {
         // Opening a folder replaces the grid before the rest of a rapid
         // double/triple-click arrives. Do not let that same physical click burst
         // activate whichever app has just appeared at the old coordinate.
-        else if event.clickCount == 1, bounds.contains(convert(event.locationInWindow, from: nil)) { actions?.activate(id) }
+        else if event.clickCount == 1, hitRect(contains: convert(event.locationInWindow, from: nil)) { actions?.activate(id) }
         else { Probe.note("  IGNORED: clickCount \(event.clickCount)") }
         dragging = false; needsDisplay = true
     }

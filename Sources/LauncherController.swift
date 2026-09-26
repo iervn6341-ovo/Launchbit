@@ -2,6 +2,8 @@ import AppKit
 import AVFoundation
 import CoreImage
 import ImageIO
+import QuartzCore
+import os
 
 @MainActor
 final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegate, TileActions {
@@ -121,7 +123,31 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     private var isDraggingItem = false
     private var openingSettings = false
     private var resizeObserver: NSObjectProtocol?
-    private var suppressScreenRelayout = false
+    /// Always-on trace for the screen-parameter relayout race (see show() and
+    /// the didChangeScreenParametersNotification observer below). Unlike
+    /// Probe, this is not gated behind LAUNCHBIT_PROBE=1 -- the whole point is
+    /// that a report of "the folder grid jumped after a while" can be traced
+    /// after the fact from Console.app / `log show`, without having had the
+    /// foresight to launch with the env var set first.
+    private static let layoutLog = Logger(subsystem: "local.launchbit.launcher", category: "layout")
+    /// didChangeScreenParametersNotification (menu-bar auto-hide finishing,
+    /// a display reconfiguring, waking from sleep) fires asynchronously --
+    /// often tens to hundreds of ms after show() sets presentationOptions,
+    /// sometimes close to a second after a sleep/wake cycle. A plain Bool set
+    /// back to false at the end of show()'s synchronous block does not cover
+    /// that gap, so the notification lands after the guard has already
+    /// re-opened and drives a second, later render() with the now-settled
+    /// screen metrics -- which is what shows up as the folder grid's icon
+    /// size/spacing changing a second or so after it first appears. Tracking
+    /// a deadline instead of a flag keeps the suppression alive for as long
+    /// as that notification can plausibly still be in flight.
+    private var suppressScreenRelayoutUntil: CFTimeInterval = 0
+    private static let screenRelayoutSuppressWindow: CFTimeInterval = 0.6
+    /// Diagnostic-only, not part of the real tile cache: the last folder cell
+    /// size layoutLog reported, so the trace below fires on an actual
+    /// icon-size/padding change rather than every render() call.
+    private var lastLoggedCellSize: NSSize = .zero
+    private var lastLoggedFolderPanelFrame: NSRect = .zero
     private var launchingTile: TileView?
     private var dragSourceID: String?
     private var dragBaseItems: [String]?
@@ -250,8 +276,15 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         }
         resizeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isVisible, !self.suppressScreenRelayout else { return }
+                guard let self, self.isVisible else { return }
+                let now = CACurrentMediaTime()
+                guard now >= self.suppressScreenRelayoutUntil else {
+                    Self.layoutLog.notice("screenParametersChanged: suppressed, \(self.suppressScreenRelayoutUntil - now, format: .fixed(precision: 3))s left in window")
+                    return
+                }
+                let before = self.root.bounds.size
                 self.configureWindow(); self.render()
+                Self.layoutLog.notice("screenParametersChanged: relayout ran, root size \(before.width, format: .fixed(precision: 1))x\(before.height, format: .fixed(precision: 1)) -> \(self.root.bounds.width, format: .fixed(precision: 1))x\(self.root.bounds.height, format: .fixed(precision: 1)), folder=\(self.folder ?? "nil", privacy: .public)")
             }
         }
         // Instantiating the shared field editor costs ~20 ms the first time.
@@ -300,14 +333,21 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         // drive a second configureWindow()/render() in the middle of show() --
         // a full duplicate layout, ~8 ms, on every single open. Set the
         // presentation options first so the one layout below sees the final
-        // screen metrics, and suppress the notification while it runs.
+        // screen metrics, and suppress the notification for a window past the
+        // end of this synchronous block: the notification is posted
+        // asynchronously once the menu bar actually finishes auto-hiding,
+        // which can land well after this function returns (worse, and more
+        // noticeably, after sleep/wake or a Space change) -- a flag flipped
+        // back off here would already be open by the time it arrives, letting
+        // that stale-metrics notification drive a second, later relayout that
+        // reads as the folder grid's icon size/spacing jumping a second or so
+        // after it first appeared.
         if !window.isVisible { priorPresentation = NSApp.presentationOptions }
-        suppressScreenRelayout = true
+        suppressScreenRelayoutUntil = CACurrentMediaTime() + Self.screenRelayoutSuppressWindow
         if !store.state.preferences.windowed { NSApp.presentationOptions = [.autoHideMenuBar] }
         configureWindow()
         render()
         flushStaleTiles()
-        suppressScreenRelayout = false
         NSApp.activate(ignoringOtherApps: true)
         let alreadyOnscreen = window.isVisible
         if !alreadyOnscreen { window.alphaValue = 0 }
@@ -352,7 +392,15 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         stopEdgePaging()
         store.state.lastPage = page; store.save()
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if let appID { animateApplicationLaunch(appID, duration: reduced ? 0.10 : 0.24) }
+        if let appID {
+            // hide() never touches folder/folderPath/cardCache -- only show()
+            // resets folder to nil, and only for the root grid's own render.
+            // So whatever folder was open when the app inside it launched is
+            // still "open" as far as cardCache is concerned the next time
+            // this same folder is reopened.
+            Self.layoutLog.notice("hide(launching): appID=\(appID, privacy: .public), folder=\(self.folder ?? "nil", privacy: .public), folderPanelAnimating=\(self.folderPanel.layer?.animation(forKey: "folder-transition") != nil)")
+            animateApplicationLaunch(appID, duration: reduced ? 0.10 : 0.24)
+        }
         animateLaunchSurface(showing: false, duration: reduced ? 0.10 : 0.24, closingScale: appID == nil ? 1.045 : 1.09)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = reduced ? 0.10 : 0.24
@@ -370,7 +418,29 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     private func animateLaunchSurface(showing: Bool, duration: TimeInterval, closingScale: CGFloat = 1.045) {
-        for view in [rootScroll, cardScroll] where !view.isHidden {
+        for view in [rootScroll, cardScroll] {
+            guard !view.isHidden else {
+                // A view that is hidden right now still needs its previous
+                // "launch-scale" cleared, not just skipped. hide(launching:)
+                // scales cardScroll up to closingScale (1.09 for an app
+                // launch) with isRemovedOnCompletion = false, so it survives
+                // its own animation. show() always resets folder to nil
+                // *before* calling this, so cardScroll is hidden at exactly
+                // this moment every single time -- the old `where
+                // !view.isHidden` filter skipped it here unconditionally,
+                // meaning that leftover 109% scale was never actually
+                // cleared. It sat dormant on cardScroll.layer until the same
+                // folder was reopened and its own "folder-transition" spring
+                // animation finished and got removed (~0.44 s later) --
+                // uncovering the stale 1.09x transform underneath, which
+                // reads as the icons/padding suddenly jumping about a second
+                // after the folder appears to have opened normally. Resetting
+                // unconditionally, even while hidden, means there is nothing
+                // left to resurface.
+                view.layer?.removeAnimation(forKey: "launch-scale")
+                view.layer?.transform = CATransform3DIdentity
+                continue
+            }
             animateLaunchSurface(view, showing: showing, duration: duration, closingScale: closingScale)
         }
     }
@@ -399,7 +469,11 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
 
     private func animateApplicationLaunch(_ id: String, duration: TimeInterval) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let tile = tiles.first(where: { $0.id == id }), let layer = tile.layer else { return }
+              let tile = tiles.first(where: { $0.id == id }), let layer = tile.layer else {
+            Self.layoutLog.notice("animateApplicationLaunch: no tile found for \(id, privacy: .public) in folder=\(self.folder ?? "nil", privacy: .public)")
+            return
+        }
+        Self.layoutLog.notice("animateApplicationLaunch: tile=\(ObjectIdentifier(tile).hashValue), frame=\(NSStringFromRect(tile.frame), privacy: .public), folder=\(self.folder ?? "nil", privacy: .public)")
         clearApplicationLaunchAnimation()
         launchingTile = tile
         // Tile layers use AppKit's top-left geometry. Compensate explicitly so the
@@ -419,6 +493,9 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     private func clearApplicationLaunchAnimation() {
+        if let tile = launchingTile {
+            Self.layoutLog.notice("clearApplicationLaunchAnimation: tile=\(ObjectIdentifier(tile).hashValue), folder=\(self.folder ?? "nil", privacy: .public)")
+        }
         launchingTile?.layer?.removeAnimation(forKey: "application-launch")
         launchingTile = nil
     }
@@ -721,7 +798,26 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
             let panelWidth = min(size.width - 90, CGFloat(columns) * cellWidth + Self.folderInsetX * 2)
             let panelHeight = min(size.height - 110, CGFloat(rows) * cellHeight + Self.folderInsetTop + Self.folderInsetBottom)
             let panelY = (size.height - panelHeight) / 2
-            folderPanel.frame = NSRect(x: (size.width - panelWidth) / 2, y: panelY, width: panelWidth, height: panelHeight)
+            let newPanelFrame = NSRect(x: (size.width - panelWidth) / 2, y: panelY, width: panelWidth, height: panelHeight)
+            // Ground truth for the icon-to-edge gap the user actually measures
+            // off a screenshot -- unlike cellWidth/cellHeight above (which the
+            // outer render()-rebuild log tracks), this is the literal card
+            // frame. Logged unconditionally whenever it moves so a mid-flight
+            // collision with the open/close spring shows up even if it does
+            // not change any cached size the rest of render() cares about.
+            // isAnimating: a CAAnimation is still attached to this layer for
+            // the "folder-transition" key -- render() setting a fresh model
+            // frame while that key-framed transform is still playing (built
+            // from the *old* bounds, see springIn()/centeredScale()) is
+            // exactly the kind of collision that would show a stale-looking
+            // padding for the remainder of that animation without ever
+            // touching gridSize/cellWidth.
+            if folder != nil, newPanelFrame != lastLoggedFolderPanelFrame, lastLoggedFolderPanelFrame != .zero {
+                let isAnimating = folderPanel.layer?.animation(forKey: "folder-transition") != nil
+                Self.layoutLog.notice("render: folderPanel frame \(NSStringFromRect(self.lastLoggedFolderPanelFrame), privacy: .public) -> \(NSStringFromRect(newPanelFrame), privacy: .public), mid-animation=\(isAnimating)")
+            }
+            lastLoggedFolderPanelFrame = newPanelFrame
+            folderPanel.frame = newPanelFrame
             folderTitle.frame = NSRect(x: (size.width - 420) / 2, y: panelY + 24, width: 420, height: 40)
             folderBack.frame = NSRect(x: folderPanel.frame.minX + 26, y: panelY + 28, width: 32, height: 32)
             availableWidth = panelWidth - Self.folderInsetX * 2
@@ -741,6 +837,32 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         let gridSize = NSSize(width: contentWidth, height: contentHeight)
         let canReuseTiles = Set(all) == Set(cachedItems) && folder == cachedFolder && prefs == cachedPreferences && gridSize == cachedGridSize
         let rebuild = force || (!canReuseTiles && all != cachedItems) || folder != cachedFolder || prefs != cachedPreferences || gridSize != cachedGridSize
+        // Reopening a folder right after launching an app from inside it is a
+        // reported repro for the padding/icon-size glitch. That path always
+        // reuses whatever cardCache last held (hide() never touches folder,
+        // folderPath, or cardCache -- only show() resets folder to nil, for
+        // the *root* grid), so if this fires with rebuild=false the existing
+        // TileView objects and their .frame values are carried over untouched
+        // rather than recomputed. sameOrder specifically catches the case
+        // where the item Set matches but the array order does not, which
+        // takes the layoutTiles() reuse path (frameForTile() below) instead
+        // of either a full rebuild or a true no-op.
+        if folder != nil {
+            Self.layoutLog.notice("render(folder): rebuild=\(rebuild), canReuseTiles=\(canReuseTiles), sameOrder=\(all == self.cachedItems), sameFolder=\(self.folder == self.cachedFolder), samePrefs=\(prefs == self.cachedPreferences), sameGridSize=\(gridSize == self.cachedGridSize), tileCount=\(self.tiles.count), itemCount=\(all.count)")
+        }
+        // Always-on, not just under LAUNCHBIT_PROBE: a cellWidth/cellHeight
+        // change is exactly what makes an already-open folder's icon size
+        // and padding jump (see the icon= calculation below), and it is the
+        // one thing a report of "the folder grid jumped after a while" needs
+        // a trace of after the fact. Guarded on the cell size specifically,
+        // not just gridSize -- gridSize also changes on an ordinary page
+        // count change (contentWidth = availableWidth * pageCount), which
+        // has nothing to do with this and would otherwise drown it out.
+        let cellSize = NSSize(width: cellWidth, height: cellHeight)
+        if folder != nil, cellSize != lastLoggedCellSize, lastLoggedCellSize != .zero {
+            Self.layoutLog.notice("render: folder cell size changed \(self.lastLoggedCellSize.width, format: .fixed(precision: 1))x\(self.lastLoggedCellSize.height, format: .fixed(precision: 1)) -> \(cellSize.width, format: .fixed(precision: 1))x\(cellSize.height, format: .fixed(precision: 1))")
+        }
+        if folder != nil { lastLoggedCellSize = cellSize }
         if rebuild {
             Probe.note("    render: rebuilding \(all.count) tiles for \(folder ?? "root")")
             pageAnimationToken += 1; isPaging = false; gestureStartOffset = nil
@@ -1447,6 +1569,16 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         // starts closer still to full size -- there is no arrival to sell, only
         // a change of contents.
         let opening = interruptedCardScale ?? (fromRoot ? Self.folderOpenScale : Self.folderNestedOpenScale)
+        // hasLaunchScale/launchScaleM11: whether a leftover "launch-scale"
+        // animation (from hide(launching:)'s cardScroll zoom-out, see
+        // animateLaunchSurface()) is still attached at this exact moment,
+        // and what scale it is currently presenting. If this is non-nil and
+        // != 1.0 here, it will resurface once this call's own
+        // "folder-transition" animation finishes and is removed -- that is
+        // the mechanism this whole investigation has been chasing.
+        let launchScaleAnim = cardScroll.layer?.animation(forKey: "launch-scale") != nil
+        let launchScaleM11 = cardScroll.layer?.presentation()?.transform.m11
+        Self.layoutLog.notice("animateFolderOpen: token=\(token), fromRoot=\(fromRoot), opening=\(opening, format: .fixed(precision: 3)), interrupted=\(self.interruptedCardScale != nil), frame=\(NSStringFromRect(self.folderPanel.frame), privacy: .public), hasLaunchScale=\(launchScaleAnim), launchScaleM11=\(launchScaleM11 ?? -1, format: .fixed(precision: 4))")
         let rise = springIn(folderPanel, from: opening)
         folderPanel.layer?.add(group(rise, folderFade(0.1, 1)), forKey: "folder-transition")
         cardScroll.layer?.removeAnimation(forKey: "folder-transition")
@@ -1531,6 +1663,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         if let layer = folderPanel.layer, layer.animation(forKey: "folder-transition") != nil,
            !folderPanel.isHidden, let shown = layer.presentation()?.transform.m11, abs(shown - 1) > 0.01 {
             interruptedCardScale = shown
+            Self.layoutLog.notice("settleFolderTransition: interrupted an in-flight animation at scale=\(shown, format: .fixed(precision: 3))")
         } else {
             interruptedCardScale = nil
         }
@@ -2157,7 +2290,24 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         return plainFieldEditor
     }
 
-    func windowDidResize(_ notification: Notification) { if isVisible { render() } }
+    /// A second, independent path into render() that the screen-parameters
+    /// suppression above does not touch: configureWindow() itself calls
+    /// window.setFrame(screen.frame, ...) in borderless mode, and the system
+    /// can also move/resize a borderless floating window on its own when a
+    /// display reconfigures (sleep/wake, a Space change) -- neither goes
+    /// through NSApplication.didChangeScreenParametersNotification. In
+    /// windowed mode a resize is the user dragging the edge and must always
+    /// be honoured immediately, so only borderless mode is ever suppressed.
+    func windowDidResize(_ notification: Notification) {
+        guard isVisible else { return }
+        let frame = window.frame
+        if !store.state.preferences.windowed, CACurrentMediaTime() < suppressScreenRelayoutUntil {
+            Self.layoutLog.notice("windowDidResize: suppressed, frame=\(frame.width, format: .fixed(precision: 1))x\(frame.height, format: .fixed(precision: 1))")
+            return
+        }
+        Self.layoutLog.notice("windowDidResize: relayout ran, frame=\(frame.width, format: .fixed(precision: 1))x\(frame.height, format: .fixed(precision: 1)), windowed=\(self.store.state.preferences.windowed), folder=\(self.folder ?? "nil", privacy: .public)")
+        render()
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool { hide(); return false }
     func windowDidResignKey(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
