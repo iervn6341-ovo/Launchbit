@@ -99,7 +99,10 @@ final class LauncherStore {
             DispatchQueue.main.async {
                 self.isScanning = false
                 let discovered = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                guard discovered != self.apps else { return }
+                // Nothing new to adopt, but every icon should still be loaded: this
+                // covers a pass where an earlier load was dropped (the size
+                // slider moved up, an app's bundle was briefly unreadable).
+                guard discovered != self.apps else { self.prewarmIcons(); return }
                 self.icons = self.icons.filter { discovered[$0.key] == self.apps[$0.key] }
                 self.apps = discovered
                 self.searchTerms.removeAll()
@@ -202,23 +205,84 @@ final class LauncherStore {
         state.folders[id]?.name ?? state.aliases[id] ?? apps[id]?.name ?? "App"
     }
 
+    /// The one cached copy of an app's icon: a plain bitmap, `masterPixels` on a
+    /// side. Every other size is drawn from it (see `icon(_:points:scale:)`).
+    ///
+    /// What `NSWorkspace.icon(forFile:)` returns is deliberately never kept. That
+    /// object is backed by IconServices, and the first time it is drawn at a real
+    /// size the system maps about 2 MB of store and about 2 MB of XPC shared
+    /// memory behind it, held for as long as the image lives. Measured with 125
+    /// apps: keeping the originals cost 308 MB, one block per app; flattening and
+    /// dropping them cost 69 MB. A long session that had touched most of a
+    /// 147-app library was sitting at 200-250 MB, nearly all of it that.
     func icon(_ id: String) -> NSImage {
         if let image = icons[id] { return image }
         guard let record = apps[id], pendingIcons.insert(id).inserted else { return placeholderIcon }
+        let pixels = masterEdge()
         // Bundle icon lookup must not block the opening animation or drawing.
         iconQueue.async {
-            let image = NSWorkspace.shared.icon(forFile: record.path)
-            image.size = NSSize(width: 128, height: 128)
+            // The system's image, and the memory behind it, lives and dies inside
+            // this pool; only the flattened copy leaves it.
+            let master: NSImage? = autoreleasepool {
+                let original = NSWorkspace.shared.icon(forFile: record.path)
+                original.size = NSSize(width: 128, height: 128)
+                return Self.flattened(original, pixels: pixels)
+            }
             DispatchQueue.main.async {
                 self.pendingIcons.remove(id)
-                guard self.apps[id] == record else { return }
-                self.icons[id] = image
+                guard self.apps[id] == record, let master else { return }
+                self.icons[id] = master
                 self.rasterIcons = self.rasterIcons.filter { $0.key.id != id }
-                self.decodeQueue.append(id); self.dripDecoding()
                 self.onIconChange?(id)
             }
         }
         return placeholderIcon
+    }
+
+    /// Edge, in pixels, of the stored copy: the largest an icon is drawn on any
+    /// connected display. It starts from the icon-size preference and only ever
+    /// grows (see `growMaster`), so everything smaller is a reduction, never an
+    /// enlargement.
+    private var masterPixels = 0
+    private func masterEdge() -> Int {
+        if masterPixels == 0 {
+            let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+            masterPixels = max(128, Int((CGFloat(state.preferences.iconSize) * scale).rounded()))
+        }
+        return masterPixels
+    }
+
+    /// A larger icon than the stored copy can supply -- the size slider moved up,
+    /// or a denser display arrived. Enlarging the bitmap would only blur it, so
+    /// the stored copies are dropped and reloaded at the new size; the tiles
+    /// show the placeholder for the moment that takes, which is a rare event.
+    private func growMaster(toPixels pixels: Int) {
+        guard pixels > masterEdge() else { return }
+        masterPixels = pixels
+        icons.removeAll()
+        rasterIcons.removeAll()
+        rasterQueued.removeAll()
+        rasterQueue.removeAll()
+        for id in apps.keys { _ = icon(id) }
+    }
+
+    /// Draws `source` once into a bitmap `pixels` on a side and returns that.
+    /// nonisolated because it runs on the icon queue, off the main actor.
+    nonisolated private static func flattened(_ source: NSImage, pixels: Int) -> NSImage? {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return nil }
+        rep.size = NSSize(width: 128, height: 128)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        source.draw(in: NSRect(x: 0, y: 0, width: 128, height: 128), from: .zero,
+                    operation: .sourceOver, fraction: 1, respectFlipped: false,
+                    hints: [.interpolation: NSImageInterpolation.high])
+        NSGraphicsContext.restoreGraphicsState()
+        let flat = NSImage(size: NSSize(width: 128, height: 128))
+        flat.addRepresentation(rep)
+        return flat
     }
 
     /// The icon for `id` flattened to the exact size it will be drawn at, so the
@@ -235,7 +299,9 @@ final class LauncherStore {
     /// and the drip below has the flat copy ready before anything scrolls.
     func flatIcon(_ id: String, points: CGFloat, scale: CGFloat) -> NSImage? {
         let pixels = Int((points * max(scale, 1)).rounded())
-        guard pixels > 0, icons[id] != nil else { return nil }
+        guard pixels > 0 else { return nil }
+        growMaster(toPixels: pixels)
+        guard icons[id] != nil else { return nil }
         let key = RasterKey(id: id, pixels: pixels)
         if let cached = rasterIcons[key] { return cached }
         if rasterQueued.insert(key).inserted { rasterQueue.append((id, points)); dripRasters() }
@@ -244,10 +310,15 @@ final class LauncherStore {
 
     func icon(_ id: String, points: CGFloat, scale: CGFloat) -> NSImage {
         let pixels = Int((points * max(scale, 1)).rounded())
-        guard pixels > 0, icons[id] != nil else { return icon(id) }
+        guard pixels > 0 else { return icon(id) }
+        growMaster(toPixels: pixels)
+        guard icons[id] != nil else { return icon(id) }
         let key = RasterKey(id: id, pixels: pixels)
         if let cached = rasterIcons[key] { return cached }
         let source = icon(id)
+        // The stored copy is already exactly this size: share it rather than
+        // keeping a second identical bitmap.
+        if pixels == masterEdge() { rasterIcons[key] = source; return source }
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
@@ -280,42 +351,15 @@ final class LauncherStore {
             .joined(separator: ", ")
     }
 
-    /// Flattening every icon costs about 14 ms each, so doing a folder's worth
-    /// on demand turned the first open into a 700 ms freeze -- the same work as
-    /// before, just collected into one place instead of spread over the page
-    /// turns. This does it ahead of time, a few milliseconds per run-loop turn,
-    /// while the launcher is idle in the Dock, so it never lands as a stall.
-    /// The first time an icon is drawn, its bundle's .icns is decoded: measured
-    /// at about 8 of the 11 ms a first flatten costs, against 3 ms for every
-    /// flatten after it. Doing it here, once, while the launcher is idle in the
-    /// Dock, is what keeps the flattening of a freshly opened folder short
-    /// enough to finish before the first page turn. Nothing is kept -- the
-    /// pixels go into a one-pixel scratch and are thrown away.
-    private var decodeQueue: [String] = []
-    private var decoding = false
-    private static let decodeScratch = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8, samplesPerPixel: 4,
-        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
-
-    private func dripDecoding() {
-        guard !decoding, !decodeQueue.isEmpty, let scratch = Self.decodeScratch else { return }
-        decoding = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.decoding = false
-            let deadline = Date().addingTimeInterval(0.008)
-            while Date() < deadline, let id = self.decodeQueue.popLast() {
-                guard let image = self.icons[id] else { continue }
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: scratch)
-                image.draw(in: NSRect(x: 0, y: 0, width: 1, height: 1), from: .zero,
-                           operation: .copy, fraction: 1, respectFlipped: false,
-                           hints: [.interpolation: NSImageInterpolation.high])
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            self.dripDecoding()
-        }
-    }
+    /// Flattening every icon costs a few milliseconds each, so doing a folder's
+    /// worth on demand turned the first open into a freeze. The drip below does
+    /// it ahead of time, a few milliseconds per run-loop turn, while the
+    /// launcher is idle, so it never lands as a stall.
+    ///
+    /// (There used to be a second drip here that drew each freshly loaded icon
+    /// into a one-pixel scratch to pre-pay the .icns decode. The decode now
+    /// happens once, on the icon queue, when the stored copy is made -- see
+    /// `icon(_:)` -- so there is nothing left for it to warm.)
 
     /// Set while the clip view is animating across a page. That animation is
     /// driven from the main thread and redraws as it goes, so flattening work
@@ -348,6 +392,7 @@ final class LauncherStore {
         // everything -- including the copies flattened ahead of time for that
         // very folder -- and flattened them again inside the first page turn.
         let sizes = groups.flatMap(\.points).sorted()
+        for points in sizes where points > 0 { growMaster(toPixels: Int((points * scale).rounded())) }
         if sizes != rasterSizes || scale != rasterScale {
             rasterSizes = sizes; rasterScale = scale
             let wanted = Set(sizes.map { Int(($0 * scale).rounded()) })
