@@ -280,6 +280,14 @@ final class TileView: NSView {
     }
     override func accessibilityPerformPress() -> Bool { actions?.activate(id); return true }
 
+    /// `dragging` is what draws the icon at 45%. A tile whose card was hidden
+    /// mid-drag never gets its own mouseUp, so the controller has to clear it.
+    func endDrag() {
+        guard dragging else { return }
+        dragging = false
+        needsDisplay = true
+    }
+
     func setDragSourceAppearance(_ active: Bool) {
         passesDragThrough = false
         alphaValue = active ? 0.28 : 1
@@ -431,4 +439,63 @@ final class PageDot: NSButton {
         (current ? NSColor.white : NSColor.white.withAlphaComponent(0.3)).setFill()
         NSBezierPath(ovalIn: NSRect(x: bounds.midX - 3.5, y: bounds.midY - 3.5, width: 7, height: 7)).fill()
     }
+}
+
+/// The page indicator: dots on a small glass capsule. A press or drag anywhere
+/// on it picks the nearest page, so the selection can be scrubbed across pages
+/// the way the system segmented control is. Each dot stays an NSButton so its
+/// accessibility label and press action keep working.
+final class PageDotsView: NSView {
+    static let padding: CGFloat = 10
+    static let pitch: CGFloat = 22
+    var onSelect: ((Int) -> Void)?
+    private let backdrop: NSView = {
+        if #available(macOS 26.0, *) {
+            return NSGlassEffectView()
+        }
+        let fallback = NSVisualEffectView()
+        fallback.material = .hudWindow
+        fallback.blendingMode = .withinWindow
+        fallback.state = .active
+        fallback.wantsLayer = true
+        return fallback
+    }()
+    private var lastIndex: Int?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        addSubview(backdrop, positioned: .below, relativeTo: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        backdrop.frame = bounds
+        let radius = bounds.height / 2
+        if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
+            glass.cornerRadius = radius
+        } else {
+            backdrop.layer?.cornerRadius = radius
+            backdrop.layer?.masksToBounds = true
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    private func index(at event: NSEvent) -> Int? {
+        let dotCount = subviews.filter { $0 is PageDot }.count
+        guard dotCount > 0 else { return nil }
+        let x = convert(event.locationInWindow, from: nil).x - Self.padding
+        return min(max(0, Int(floor(x / Self.pitch))), dotCount - 1)
+    }
+    private func select(_ event: NSEvent) {
+        guard let index = index(at: event), index != lastIndex else { return }
+        lastIndex = index
+        onSelect?(index)
+    }
+    override func mouseDown(with event: NSEvent) { lastIndex = nil; select(event) }
+    override func mouseDragged(with event: NSEvent) { select(event) }
+    override func mouseUp(with event: NSEvent) { lastIndex = nil }
 }

@@ -98,11 +98,89 @@ final class SettingsOverlayView: NSView {
     }
 }
 
+
+/// The segmented control the system draws in a toolbar lights up the segment
+/// under the pointer with a fainter copy of the selection pill. That hover
+/// state does not appear when the control sits in an ordinary view, so the pill
+/// is drawn here, behind the control, at the frame of the hovered segment. The
+/// frames come from the control's accessibility children, which follow whatever
+/// layout the system chose.
+final class HoverTabControl: NSSegmentedControl {
+    let hoverPill = NSView()
+    private var hovered: Int?
+
+    override init(frame: NSRect) { super.init(frame: frame); setUpPill() }
+    required init?(coder: NSCoder) { super.init(coder: coder); setUpPill() }
+
+    private func setUpPill() {
+        hoverPill.wantsLayer = true
+        hoverPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        hoverPill.alphaValue = 0
+    }
+
+    // A tracking area on the control never produced a single event here, so
+    // follow the pointer with a local monitor while the control is in a window.
+    private var moveMonitor: Any?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let moveMonitor { NSEvent.removeMonitor(moveMonitor); self.moveMonitor = nil }
+        guard window != nil else { setHovered(nil); return }
+        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if event.type == .mouseMoved { self.updateHover(at: event.locationInWindow) } else { self.setHovered(nil) }
+            return event
+        }
+    }
+    deinit { if let moveMonitor { NSEvent.removeMonitor(moveMonitor) } }
+
+    override func mouseDown(with event: NSEvent) { setHovered(nil); super.mouseDown(with: event) }
+
+    /// Segments are laid out with `.fillEqually`, so their frames follow from the
+    /// control's own bounds; the accessibility tree reports no per-segment
+    /// frames to read them from.
+    private static let trackInset: CGFloat = 3
+
+    private func updateHover(at windowPoint: NSPoint) {
+        guard window != nil, let host = hoverPill.superview, segmentCount > 0 else { return }
+        let point = convert(windowPoint, from: nil)
+        let inner = bounds.insetBy(dx: Self.trackInset, dy: Self.trackInset)
+        guard bounds.contains(point), inner.width > 0 else { setHovered(nil); return }
+        let width = inner.width / CGFloat(segmentCount)
+        let index = min(max(0, Int((point.x - inner.minX) / width)), segmentCount - 1)
+        guard index != selectedSegment else { setHovered(nil); return }
+        let rect = host.convert(NSRect(x: inner.minX + CGFloat(index) * width, y: inner.minY, width: width, height: inner.height), from: self)
+            .insetBy(dx: 1, dy: 0)
+        if hovered == nil { hoverPill.frame = rect }
+        hoverPill.layer?.cornerRadius = rect.height / 2
+        hovered = index
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            hoverPill.animator().frame = rect
+            hoverPill.animator().alphaValue = 1
+        }
+    }
+
+    private func setHovered(_ index: Int?) {
+        guard hovered != index else { return }
+        hovered = index
+        guard index == nil else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.15
+            hoverPill.animator().alphaValue = 0
+        }
+    }
+}
+
 @MainActor
 final class SettingsController: NSObject {
     let store: LauncherStore
     let overlay = SettingsOverlayView()
     let tabs = NSTabView()
+    private var tabSwitcher: HoverTabControl?
+    private var isClosing = false
+    private var priorAcceptsMouseMoved: Bool?
+    private static let fadeInDuration: TimeInterval = 0.2
+    private static let fadeOutDuration: TimeInterval = 0.14
     var onPreferences: (() -> Void)?
     var onOpen: (() -> Void)?
     var onError: ((String) -> Void)?
@@ -118,20 +196,64 @@ final class SettingsController: NSObject {
 
     func show(in hostView: NSView, window: NSWindow) {
         hostWindow = window
-        if overlay.superview !== hostView {
+        isClosing = false
+        // Hover on the tab strip is driven by mouse-moved events, which a
+        // window only delivers when it asks for them.
+        if !window.acceptsMouseMovedEvents { priorAcceptsMouseMoved = false; window.acceptsMouseMovedEvents = true }
+        let appearing = overlay.superview !== hostView
+        overlay.layer?.removeAnimation(forKey: Self.fadeKey)
+        if appearing {
             overlay.removeFromSuperview()
             overlay.frame = hostView.bounds; overlay.autoresizingMask = [.width, .height]
             hostView.addSubview(overlay, positioned: .above, relativeTo: nil)
         }
         overlay.needsLayout = true; overlay.layoutSubtreeIfNeeded()
         build()
+        // The overlay used to pop in and out instantly, which next to the
+        // launcher's own fades read as a fade-out with no matching fade-in.
+        // An explicit Core Animation fade: driving alphaValue through
+        // animator() only worked the first time. After that the overlay was
+        // re-added with its alpha already at the end value, so there was
+        // nothing to animate from.
+        let startAlpha = appearing ? 0 : (overlay.layer?.presentation()?.opacity ?? 1)
+        overlay.alphaValue = 1
+        if (appearing || startAlpha < 1), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            fade(from: Float(startAlpha), to: 1, duration: Self.fadeInDuration, curve: .easeOut)
+        }
         NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(tabs)
+        window.makeFirstResponder(tabSwitcher ?? tabs)
     }
 
     func close() {
-        guard isVisible else { return }
-        overlay.removeFromSuperview(); hostWindow = nil; onOpen?()
+        guard isVisible, !isClosing else { return }
+        isClosing = true
+        let finish: () -> Void = { [weak self] in
+            guard let self, self.isClosing else { return }
+            self.isClosing = false
+            self.overlay.layer?.removeAnimation(forKey: Self.fadeKey)
+            self.overlay.removeFromSuperview(); self.overlay.alphaValue = 1
+            if let window = self.hostWindow, let prior = self.priorAcceptsMouseMoved { window.acceptsMouseMovedEvents = prior }
+            self.priorAcceptsMouseMoved = nil
+            self.hostWindow = nil; self.onOpen?()
+        }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { finish(); return }
+        let from = overlay.layer?.presentation()?.opacity ?? 1
+        overlay.alphaValue = 0
+        fade(from: from, to: 0, duration: Self.fadeOutDuration, curve: .easeIn, completion: finish)
+    }
+
+    private static let fadeKey = "settings-fade"
+    private func fade(from: Float, to: Float, duration: TimeInterval, curve: CAMediaTimingFunctionName,
+                      completion: (() -> Void)? = nil) {
+        guard let layer = overlay.layer else { completion?(); return }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { completion?() }
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from; animation.toValue = to
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: curve)
+        layer.add(animation, forKey: Self.fadeKey)
+        CATransaction.commit()
     }
 
     private func build() {
@@ -143,7 +265,12 @@ final class SettingsController: NSObject {
         let container = NSView(frame: NSRect(origin: .zero, size: size))
         container.autoresizingMask = [.width, .height]
         overlay.panel.addSubview(container)
-        tabs.frame = NSRect(x: 22, y: 72, width: size.width - 44, height: size.height - 96)
+        // NSTabView's own tab strip is small and fixed. A large segmented
+        // control gives the tall system look (and, on macOS 26, its glass
+        // selection), so the tab view only hosts the pages.
+        let switcherHeight: CGFloat = 48
+        tabs.tabViewType = .noTabsNoBorder
+        tabs.frame = NSRect(x: 22, y: 72, width: size.width - 44, height: size.height - 96 - switcherHeight - 12)
         tabs.autoresizingMask = [.width, .height]
         container.addSubview(tabs)
         addTab("外觀與操作", contents: appearance())
@@ -151,9 +278,66 @@ final class SettingsController: NSObject {
         addTab("App 管理", contents: management())
         addTab("備份與關於", contents: backup())
         if selected >= 0 && selected < tabs.numberOfTabViewItems { tabs.selectTabViewItem(at: selected) }
+        let switcher = HoverTabControl(labels: tabs.tabViewItems.map(\.label), trackingMode: .selectOne,
+                                       target: self, action: #selector(switchTab(_:)))
+        // .extraLarge (macOS 26) is the height a toolbar page switcher has;
+        // .large came out noticeably shorter.
+        if #available(macOS 26.0, *) { switcher.controlSize = .extraLarge } else { switcher.controlSize = .large }
+        switcher.segmentStyle = .automatic
+        // The panel hands this control keyboard focus when it opens, which drew a
+        // blue ring around the selected tab before anything was pressed.
+        switcher.focusRingType = .none
+        switcher.segmentDistribution = .fillEqually
+        switcher.setAccessibilityLabel("設定分頁")
+        switcher.selectedSegment = max(0, tabs.indexOfTabViewItem(tabs.selectedTabViewItem ?? NSTabViewItem()))
+        switcher.sizeToFit()
+        // macOS 27 added NSSegmentedControl.role. `.tabs` is what a toolbar page
+        // switcher uses: a glass track with a neutral selection pill that turns
+        // into a refracting lens while pressed or dragged. Compared against the
+        // other configurations in a test window, only this one produced the lens;
+        // `.large`, `borderShape = .capsule` and a glass view behind the control
+        // all leave the flat accent-coloured selection.
+        if #available(macOS 27.0, *) {
+            switcher.role = .tabs
+            switcher.sizeToFit()
+            switcher.frame.origin = NSPoint(x: (size.width - switcher.frame.width) / 2,
+                                            y: size.height - 22 - switcherHeight + (switcherHeight - switcher.frame.height) / 2)
+            switcher.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin]
+            container.addSubview(switcher.hoverPill)
+            container.addSubview(switcher)
+        } else {
+            // Without `.tabs` the control has no track of its own on macOS 26;
+            // give it a glass capsule instead. Older systems keep the plain control.
+            switcher.sizeToFit()
+            let inset = NSSize(width: 6, height: 4)
+            let trackSize = NSSize(width: switcher.frame.width + inset.width * 2, height: switcher.frame.height + inset.height * 2)
+            let trackFrame = NSRect(x: (size.width - trackSize.width) / 2,
+                                    y: size.height - 22 - switcherHeight + (switcherHeight - trackSize.height) / 2,
+                                    width: trackSize.width, height: trackSize.height)
+            if #available(macOS 26.0, *) {
+                let track = NSGlassEffectView(frame: trackFrame)
+                track.cornerRadius = trackSize.height / 2
+                let holder = NSView(frame: NSRect(origin: .zero, size: trackSize))
+                switcher.frame.origin = NSPoint(x: inset.width, y: inset.height)
+                holder.addSubview(switcher)
+                track.contentView = holder
+                track.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin]
+                container.addSubview(track)
+            } else {
+                switcher.frame.origin = trackFrame.origin
+                switcher.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin]
+                container.addSubview(switcher)
+            }
+        }
+        tabSwitcher = switcher
         let open = ActionButton("完成") { [weak self] in self?.close() }
         open.frame = NSRect(x: size.width - 145, y: 24, width: 120, height: 30)
         open.autoresizingMask = [.minXMargin]; container.addSubview(open)
+    }
+
+    @objc private func switchTab(_ sender: NSSegmentedControl) {
+        guard sender.selectedSegment >= 0, sender.selectedSegment < tabs.numberOfTabViewItems else { return }
+        tabs.selectTabViewItem(at: sender.selectedSegment)
     }
 
     /// Each tab scrolls. The contents used to be pinned to the top of a fixed

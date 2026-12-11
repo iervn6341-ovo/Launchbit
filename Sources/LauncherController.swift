@@ -30,7 +30,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     let cardGrid = CanvasView()
     var scroll: LauncherScrollView { folder == nil ? rootScroll : cardScroll }
     var grid: CanvasView { folder == nil ? rootGrid : cardGrid }
-    let dots = NSView()
+    let dots = PageDotsView()
     let empty = NSTextField(labelWithString: "")
     let folderTitle = NSButton()
     let folderBack = NSButton()
@@ -165,6 +165,24 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     private var dragHoverTimer: Timer?
     private var dragHoverGroupReady = false
     private var dragHoverGroupingCandidate = false
+    /// Counts down while an app being dragged is held outside the open folder's
+    /// card. When it runs out the launcher steps up a level underneath the
+    /// still-held app (see `leaveFolderWhileDragging`).
+    private var folderExitTimer: Timer?
+    /// True once a drag has stepped up out of its folder. The tile that took the
+    /// mouse-down now lives in a card that has been hidden, so the release is
+    /// also caught by `mouseUpMonitor` rather than trusted to reach that tile.
+    private var dragLeftFolderMidDrag = false
+    private var mouseUpMonitor: Any?
+    /// Same reasoning for the movement: once the card is hidden, do not rely on
+    /// it still reaching the tile that took the mouse-down. The counters say, in
+    /// the dragDidEnd log, how many moves followed the step up and how many of
+    /// them only the monitor delivered.
+    private var mouseDragMonitor: Any?
+    private var dragMovesAfterLeaving = 0
+    private var dragMovesViaMonitor = 0
+    private var dragLastWindowPoint = NSPoint.zero
+    private static let folderExitDwell: TimeInterval = 1.2
 
     var query: String { search.stringValue }
     var items: [String] { store.items(query: query, folder: folder) }
@@ -273,6 +291,17 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.window.isKeyWindow, self.isVisible else { return event }
             return self.handleKey(event) ? nil : event
+        }
+        mouseDragMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
+            guard let self, self.isDraggingItem, self.dragLeftFolderMidDrag, let id = self.dragSourceID else { return event }
+            self.dragMovesViaMonitor += 1
+            self.dragMoved(id, to: event.locationInWindow)
+            return event
+        }
+        mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            guard let self, self.isDraggingItem, self.dragLeftFolderMidDrag, let id = self.dragSourceID else { return event }
+            self.dragDidEnd(id, at: event.locationInWindow)
+            return event
         }
         resizeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -706,9 +735,17 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         // Never while something is being dragged: a tile in flight sits wherever
         // the pointer is, including over a page it does not belong to yet, and
         // hiding it mid-drag would make it vanish from under the cursor.
-        guard !vertical, !isDraggingItem else { return }
+        guard !vertical else { return }
         for tile in tiles {
             let wanted = tile.frame.intersects(reach)
+            // While dragging only ever bring tiles back. Skipping the whole pass
+            // also skipped this half of it, so an edge page-turn during a drag
+            // arrived on a page whose tiles had been culled earlier and left it
+            // empty, with nothing to show them again until the drag was over.
+            if isDraggingItem {
+                if wanted && tile.isHidden { tile.isHidden = false }
+                continue
+            }
             if tile.isHidden == wanted { tile.isHidden = !wanted }
         }
     }
@@ -721,7 +758,10 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         if let broken = folderPath.firstIndex(where: { store.state.folders[$0] == nil }) {
             folderPath.removeSubrange(broken...)
         }
-        if isPresenting || isPaging || gestureStartOffset != nil { pendingRefresh = true; return }
+        if isPresenting || isPaging || gestureStartOffset != nil {
+            Self.layoutLog.notice("refresh: DEFERRED isPresenting=\(self.isPresenting), isPaging=\(self.isPaging), gesture=\(self.gestureStartOffset != nil)")
+            pendingRefresh = true; return
+        }
         let preserveTiles = preserveTilesOnNextRefresh
         preserveTilesOnNextRefresh = false
         guard isVisible else { rootCache = GridCache(); cardCache = GridCache(); return }
@@ -938,14 +978,15 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         let bottom = bottom ?? (store.state.preferences.windowed ? 68 : 108)
         let count = pageCount
         dots.isHidden = vertical || count <= 1
-        let dotWidth = CGFloat(count) * 22
+        let dotWidth = CGFloat(count) * PageDotsView.pitch + PageDotsView.padding * 2
         dots.frame = NSRect(x: (size.width - dotWidth) / 2, y: size.height - bottom + 24, width: dotWidth, height: 24)
         if folder != nil { dots.frame.origin.y = folderPanel.frame.maxY - 36 }
         if count != cachedDotCount {
             cachedDotCount = count
-            dots.subviews.forEach { $0.removeFromSuperview() }
+            dots.subviews.filter { $0 is PageDot }.forEach { $0.removeFromSuperview() }
+            dots.onSelect = { [weak self] page in self?.changePage(to: page) }
             for index in 0..<count {
-                let dot = PageDot(frame: NSRect(x: CGFloat(index) * 22, y: 0, width: 22, height: 24))
+                let dot = PageDot(frame: NSRect(x: PageDotsView.padding + CGFloat(index) * PageDotsView.pitch, y: 0, width: PageDotsView.pitch, height: 24))
                 dot.tag = index; dot.target = self; dot.action = #selector(dotClick(_:))
                 dot.setAccessibilityLabel("第 \(index + 1) 頁，共 \(count) 頁")
                 dots.addSubview(dot)
@@ -1864,7 +1905,13 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
 
     func previewDrop(_ source: String, around target: String, after: Bool) {
         guard query.isEmpty, let base = dragBaseItems, dragSourceID == source else { return }
-        let preview = DragLayout.preview(items: base, source: source, around: target, after: after)
+        // An app carried up out of a folder is not among this level's items yet,
+        // and DragLayout.preview hands the list back untouched for a source it
+        // cannot find -- so nothing made room for it. Seeding it at the end gives
+        // the preview something to move; layoutTiles() has no tile for it and
+        // skips it, which leaves exactly the gap.
+        let items = base.contains(source) ? base : base + [source]
+        let preview = DragLayout.preview(items: items, source: source, around: target, after: after)
         guard preview != dragPreviewItems else { return }
         dragPreviewItems = preview
         layoutTiles(in: preview)
@@ -2000,6 +2047,7 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     func dragDidBegin(_ id: String) {
+        Self.layoutLog.notice("dragDidBegin: id=\(id, privacy: .public), folder=\(self.folder ?? "nil", privacy: .public), page=\(self.activePage), tiles=\(self.tiles.count), isPaging=\(self.isPaging)")
         settleFolderTransition()
         isDraggingItem = true
         scrollDelta = 0
@@ -2040,6 +2088,9 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
                                            y: rootPoint.y - overlay.frame.height / 2)
         }
         trackDragEdge(rootPoint)
+        dragLastWindowPoint = windowPoint
+        if dragLeftFolderMidDrag { dragMovesAfterLeaving += 1 }
+        updateFolderExitDwell(rootPoint)
 
         guard scroll.frame.contains(rootPoint) else {
             clearCustomDropTarget()
@@ -2056,7 +2107,14 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
     }
 
     func dragDidEnd(_ id: String, at windowPoint: NSPoint) {
-        guard dragSourceID == id else { return }
+        // isDraggingItem: the release can now arrive twice (the tile's own
+        // mouseUp and mouseUpMonitor); the first one clears it, the second must
+        // not drop the same app again.
+        guard isDraggingItem, dragSourceID == id else {
+            Self.layoutLog.notice("dragDidEnd: IGNORED, dragSourceID=\(self.dragSourceID ?? "nil", privacy: .public) != id=\(id, privacy: .public)")
+            return
+        }
+        cancelFolderExitDwell()
         let rootPoint = root.convert(windowPoint, from: nil)
         let viewport = scroll.frame
         let pagingEdgeDrop = edgeDirection != 0
@@ -2081,6 +2139,8 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         tiles.first(where: { $0.id == id })?.setDragSourceAppearance(false)
         isDraggingItem = false
         stopEdgePaging()
+        let branch = target != nil ? "onto \(target!.id)" : insideGrid ? "blank" : "outer canvas"
+        Self.layoutLog.notice("dragDidEnd: id=\(id, privacy: .public), folder=\(self.folder ?? "nil", privacy: .public), point=\(NSStringFromPoint(rootPoint), privacy: .public), viewport=\(NSStringFromRect(viewport), privacy: .public), insideGrid=\(insideGrid), edgeDirection=\(self.edgeDirection), branch=\(branch, privacy: .public), isPaging=\(self.isPaging), leftFolder=\(self.dragLeftFolderMidDrag), movesAfterLeaving=\(self.dragMovesAfterLeaving), viaMonitor=\(self.dragMovesViaMonitor), groupReady=\(group)")
 
         if let target {
             drop(id, onto: target.id, group: group, after: after)
@@ -2135,6 +2195,58 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         }
     }
 
+    /// Dragging an app out of an open folder used to need the mouse released
+    /// first: only then did the launcher step back up a level, and only after
+    /// that could the app be picked up again and carried to another folder.
+    /// Holding it outside the card for `folderExitDwell` now does the stepping up
+    /// itself, with the button still down, so the app can go straight on to the
+    /// level underneath -- onto another folder, or into a gap in the grid.
+    private func updateFolderExitDwell(_ rootPoint: NSPoint) {
+        guard isDraggingItem, folder != nil, !folderPanel.frame.contains(rootPoint) else {
+            cancelFolderExitDwell()
+            return
+        }
+        guard folderExitTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.folderExitDwell, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.leaveFolderWhileDragging() }
+        }
+        folderExitTimer = timer
+        // A held mouse runs AppKit's event-tracking loop; only common mode keeps
+        // this running while the button stays down.
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func cancelFolderExitDwell() {
+        folderExitTimer?.invalidate()
+        folderExitTimer = nil
+    }
+
+    private func leaveFolderWhileDragging() {
+        folderExitTimer = nil
+        guard isDraggingItem, folder != nil, let id = dragSourceID else { return }
+        Self.layoutLog.notice("dragging out: leaving folder=\(self.folder ?? "nil", privacy: .public) with id=\(id, privacy: .public)")
+        // The dimmed source tile belongs to the level being left. Left at 28%
+        // opacity it would still be dim when this folder's card is reused as-is
+        // the next time it opens.
+        tiles.first(where: { $0.id == id })?.setDragSourceAppearance(false)
+        clearCustomDropTarget()
+        cancelDropPreview()
+        stopEdgePaging()
+        dragLeftFolderMidDrag = true
+        dragMovesAfterLeaving = 0
+        dragMovesViaMonitor = 0
+        closeFolder()
+        // The drag now belongs to the level above: positions are previewed and
+        // restored against its items, not the folder's. The app itself is still
+        // inside the folder until it is dropped.
+        dragBaseItems = items
+        dragPreviewItems = nil
+        dropCommitted = false
+        // Hit-test at the pointer straight away instead of waiting for the next
+        // movement, so a folder under it starts to react at once.
+        dragMoved(id, to: dragLastWindowPoint)
+    }
+
     private func clearCustomDropTarget() {
         dragHoverTimer?.invalidate()
         dragHoverTimer = nil
@@ -2160,11 +2272,13 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         dropCommitted = true
         discardDragNewPage(rendering: false)
         preserveTilesOnNextRefresh = true
+        Self.layoutLog.notice("dropOnOuterCanvas: id=\(id, privacy: .public), leftAFolder=\(leftAFolder), folderPath=\(self.folderPath.count), parentOfSource=\(self.store.state.parent(of: id) ?? "nil", privacy: .public)")
         if leftAFolder {
             // Move the visible level before the synchronous refresh so the app
             // immediately appears outside the folder where it was released.
             if !folderPath.isEmpty { folderPath.removeLast() }
             store.change { $0.promote(id) }
+            Self.layoutLog.notice("dropOnOuterCanvas: promoted, folderPath=\(self.folderPath.count), parentOfSource=\(self.store.state.parent(of: id) ?? "nil", privacy: .public), pendingRefresh=\(self.pendingRefresh)")
         } else {
             store.change { $0.move(id, before: nil) }
         }
@@ -2188,7 +2302,24 @@ final class LauncherController: NSObject, NSSearchFieldDelegate, NSWindowDelegat
         clearDragState()
     }
 
+    /// The dimmed source tile lives in whichever level the drag began in, and
+    /// carrying an app up out of a folder switches `tiles` to the other level
+    /// mid-drag. Restoring only the tile found by id in the current level left
+    /// the original one at 28% opacity, and it came back as the dropped app
+    /// inside the destination folder. Clear both levels.
+    private func restoreAllTileOpacity() {
+        for tile in rootTiles + cardTiles {
+            if tile.alphaValue != 1 { tile.setDragSourceAppearance(false) }
+            tile.endDrag()
+        }
+    }
+
     private func clearDragState() {
+        restoreAllTileOpacity()
+        cancelFolderExitDwell()
+        dragLeftFolderMidDrag = false
+        dragMovesAfterLeaving = 0
+        dragMovesViaMonitor = 0
         dragNewPage = false
         dragSourceID = nil
         dragBaseItems = nil
